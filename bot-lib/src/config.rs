@@ -1,7 +1,5 @@
 use crate::lang::ruleset_combinator::RulesetCombinator;
 use crate::starboard::Starboard;
-use chrono::Duration;
-use chrono::{DateTime, TimeDelta, Utc};
 use color_eyre::eyre::{Result, WrapErr};
 use parking_lot::Mutex;
 use poise::serenity_prelude::{ChannelId, UserId};
@@ -11,6 +9,7 @@ use serde::Deserialize;
 use serde_with::{DurationSeconds, serde_as};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 #[derive(Deserialize)]
 pub struct Ids {
@@ -53,7 +52,7 @@ pub struct Config {
     /// The default cooldown for text detection.
     ///
     /// This can be overridden by the `cooldown` field in a response.
-    pub default_text_detect_cooldown: TimeDelta,
+    pub default_text_detect_cooldown: Duration,
     /// The starboards that kingfisher will listen for / update.
     pub starboards: Vec<Arc<Starboard>>,
     /// Contains special ids
@@ -99,18 +98,17 @@ impl Config {
                 AutomatedKingfisherReplyConfig {
                     hit_rate: response.hit_rate.unwrap_or(raw_config.default_hit_rate),
                     message_response: response.message_response,
-                    last_triggered: Mutex::new(DateTime::UNIX_EPOCH),
+                    last_triggered: Mutex::new(None),
                     cooldown: response.cooldown,
                     unskippable: response.unskippable,
                 },
             )
         }));
 
-        let default_text_detect_cooldown: i64 =
-            raw_config.default_text_detect_cooldown.try_into()?;
-
         Ok(Self {
-            default_text_detect_cooldown: TimeDelta::seconds(default_text_detect_cooldown),
+            default_text_detect_cooldown: Duration::from_secs(
+                raw_config.default_text_detect_cooldown,
+            ),
             starboards: raw_config.starboards,
             skip_duration_text: raw_config.skip_duration_text,
             help_text: raw_config.help_text,
@@ -175,8 +173,8 @@ pub struct AutomatedKingfisherReplyConfig {
     hit_rate: f64,
     /// This makes it so it pretends the attributes of the enum are attributes of the struct
     message_response: Arc<ResponseKind>,
-    /// Per response storage of when the response was last triggered.
-    last_triggered: Mutex<DateTime<Utc>>,
+    /// Per response storage of when the response was last triggered, if ever.
+    last_triggered: Mutex<Option<Instant>>,
     /// Cooldown in seconds.
     ///
     /// Overrides the default cooldown.
@@ -203,7 +201,7 @@ pub struct RawRegisteredResponse {
     /// Cooldown in seconds.
     ///
     /// Overrides the default cooldown.
-    #[serde_as(as = "Option<DurationSeconds<i64>>")]
+    #[serde_as(as = "Option<DurationSeconds<u64>>")]
     cooldown: Option<Duration>,
     /// Whether or not the response can be skipped via the `skip_hit_rate_text` config option.
     #[serde(default)]
@@ -223,8 +221,7 @@ impl AutomatedKingfisherReplyConfig {
     ) -> Option<Arc<ResponseKind>> {
         let mut last_triggered = self.last_triggered.lock();
         let cooldown = self.cooldown.unwrap_or(*global_cooldown);
-        let time_since_last_triggered = Utc::now() - *last_triggered;
-        let allowed = time_since_last_triggered > cooldown;
+        let allowed = last_triggered.is_none_or(|last| last.elapsed() > cooldown);
         let blocked = !input.contains(skip_duration_text);
 
         if !allowed && blocked {
@@ -239,7 +236,7 @@ impl AutomatedKingfisherReplyConfig {
             return None;
         }
 
-        *last_triggered = Utc::now();
+        *last_triggered = Some(Instant::now());
 
         Some(Arc::clone(&self.message_response))
     }

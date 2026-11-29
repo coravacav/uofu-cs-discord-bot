@@ -137,5 +137,5 @@ pub async fn clip_that(
 }
 
 fn get_nice_date(timestamp: Timestamp) -> String {
-    format!("<t:{}:t>", timestamp.timestamp())
+    format!("<t:{}:t>", timestamp.unix_timestamp())
 }

@@ -1,7 +1,6 @@
 use crate::economy::YeetLeaderboard;
 use crate::{MentionableExt, TimeoutExt, data::PoiseContext, utils::GetRelativeTimestamp};
 use bot_traits::ForwardRefToTracing;
-use chrono::{DateTime, Utc};
 use color_eyre::eyre::{OptionExt, Result, bail};
 use itertools::Itertools;
 use parking_lot::Mutex;
@@ -91,7 +90,7 @@ fn create_yeet_message(
     channel_id: ChannelId,
     is_yeet_amongus_easter_egg: bool,
 ) -> Result<CreateMessage> {
-    let time = (chrono::Utc::now() + Duration::from_secs(YEET_VOTING_SECONDS))
+    let time = (jiff::Timestamp::now() + Duration::from_secs(YEET_VOTING_SECONDS))
         .discord_relative_timestamp();
 
     let message_content = if is_yeet_amongus_easter_egg {
@@ -302,7 +301,7 @@ async fn successful_yeet(
     shooters: &[UserId],
     target: &UserId,
     duration: Duration,
-    timeout_end: DateTime<Utc>,
+    timeout_end: jiff::Timestamp,
 ) -> Result<()> {
     if yeet_context.is_yeet_amongus_easter_egg {
         yeet_context

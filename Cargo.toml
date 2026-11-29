@@ -18,7 +18,6 @@ tracing-subscriber = { version = "0.3", features = [
 color-eyre = "0.6"
 poise = { version = "0.7", default-features = false, features = [
     "cache",
-    "chrono",
     "handle_panics",
 ] }
 serenity = { version = "0.12.5", default-features = false, features = [

@@ -3,10 +3,10 @@
 //! It's not all documented yet, but, damn it, it probably will never be.
 //! :thum:
 
-use chrono::{DateTime, Utc};
 use color_eyre::eyre::{Context, Result};
 use data::PoiseContext;
 use itertools::Itertools;
+use jiff::Timestamp;
 use poise::serenity_prelude::{CacheHttp, EditMember, GuildId, Member, Mentionable, User, UserId};
 use std::time::Duration;
 
@@ -54,7 +54,7 @@ trait TimeoutExt {
         cache: impl CacheHttp,
         target: &UserId,
         duration: Duration,
-    ) -> Result<(Member, DateTime<Utc>)>;
+    ) -> Result<(Member, Timestamp)>;
 }
 
 impl TimeoutExt for GuildId {
@@ -63,13 +63,13 @@ impl TimeoutExt for GuildId {
         cache: impl CacheHttp,
         target: &UserId,
         duration: Duration,
-    ) -> Result<(Member, DateTime<Utc>)> {
-        let timeout_end = chrono::Utc::now() + duration;
+    ) -> Result<(Member, Timestamp)> {
+        let timeout_end = Timestamp::now() + duration;
 
         self.edit_member(
             cache,
             target,
-            EditMember::new().disable_communication_until(timeout_end.to_rfc3339()),
+            EditMember::new().disable_communication_until(timeout_end.to_string()),
         )
         .await
         .wrap_err("Failed to edit member")

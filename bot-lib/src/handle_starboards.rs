@@ -58,7 +58,7 @@ pub async fn handle_starboards(
 
 fn is_message_too_recent(message_timestamp: &Timestamp) -> bool {
     message_timestamp.unix_timestamp()
-        < (chrono::Utc::now() - chrono::TimeDelta::weeks(1)).timestamp()
+        < (jiff::Timestamp::now() - jiff::SignedDuration::from_hours(24 * 7)).as_second()
 }
 
 fn is_message_yeet(message: &Message) -> bool {

@@ -1,10 +1,9 @@
 use crate::data::PoiseContext;
-use chrono::{Datelike, Local};
 use color_eyre::eyre::{Result, eyre};
 use poise::{
     CreateReply,
     serenity_prelude::{
-        CreateEmbed, CreateEmbedFooter,
+        CreateEmbed, CreateEmbedFooter, Timestamp,
         colours::{branding::BLURPLE, roles::BLUE},
     },
 };
@@ -168,7 +167,7 @@ async fn airport_lookup(api_key: &str, code: &str) -> Result<AirportData> {
 }
 
 async fn flight_lookup(ctx: PoiseContext<'_>, api_key: &str, code: &str) -> Option<FlightData> {
-    let date = Local::now().format("%Y-%m-%d").to_string();
+    let date = jiff::ZonedDateTime::now().date().to_string();
 
     let searched_iata = IATA_RE.is_match(code);
     let searched_icao = ICAO_RE.is_match(code);
@@ -274,7 +273,7 @@ pub async fn track_flight(ctx: PoiseContext<'_>, search: String) -> Result<()> {
 
     let speed = (flight.speed.unwrap_or(0) as f64 * 0.5399568) as i64;
     let altitude = (flight.alt.unwrap_or(0) as f64 * 3.28084) as i64;
-    let timestamp = chrono::Utc::now();
+    let timestamp = Timestamp::now();
     let dep_time_display = format_time("Departure Time", &flight.dep_time, &flight.dep_estimated);
     let arr_time_display = format_time("Arrival Time", &flight.arr_time, &flight.arr_estimated);
     let airline = flight.airline_name.unwrap_or_else(|| "Unknown".to_string());
@@ -413,8 +412,7 @@ pub async fn plane_details(ctx: PoiseContext<'_>, search: String) -> Result<()> 
     let manufacture = flight.manufacture.as_deref().unwrap_or("BoingBus");
     let engine = flight.engine.as_deref().unwrap_or("FartJet");
     let built = flight.built.unwrap_or(0);
-    let current_date = chrono::Utc::now();
-    let age = current_date.year() - built as i32;
+    let age = i64::from(jiff::ZonedDateTime::now().year()) - built;
 
     let embed = CreateEmbed::new()
         .title(format!("Aircraft Details for Flight {flight_label}"))
@@ -429,7 +427,7 @@ pub async fn plane_details(ctx: PoiseContext<'_>, search: String) -> Result<()> 
         .field("Engine Type", engine, true)
         .field("Age", format!("{age} years"), true)
         .field("Date of Manufacture", built.to_string(), true)
-        .timestamp(chrono::Utc::now())
+        .timestamp(Timestamp::now())
         .footer(CreateEmbedFooter::new("Data provided by AirLabs API"))
         .color(BLURPLE);
 

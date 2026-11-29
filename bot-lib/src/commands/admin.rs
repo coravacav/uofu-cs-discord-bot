@@ -22,7 +22,7 @@ pub async fn remove_timeout(ctx: PoiseContext<'_>, user: UserId) -> Result<()> {
         .edit_member(
             ctx,
             user,
-            EditMember::new().disable_communication_until(chrono::Utc::now().to_rfc3339()),
+            EditMember::new().disable_communication_until(jiff::Timestamp::now().to_string()),
         )
         .await
         .wrap_err("Failed to edit member")

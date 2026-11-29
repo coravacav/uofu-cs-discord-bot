@@ -1,7 +1,6 @@
 use crate::data::{PoiseContext, with_db};
-use chrono::{DateTime, TimeZone, Utc};
-use chrono_tz::America::Denver;
 use color_eyre::eyre::{OptionExt, Result};
+use jiff::{Timestamp, ZonedDateTime, tz::TimeZone};
 use poise::serenity_prelude::{
     self as serenity, ButtonStyle, CreateActionRow, CreateButton, CreateInteractionResponse,
     CreateInteractionResponseMessage, CreateMessage, EditMember, GuildId, User, UserId,
@@ -27,21 +26,27 @@ struct GuildMessageLimit {
     imposed_by: Option<u64>,
 }
 
-/// Returns the current date in Mountain Time as "YYYY-MM-DD"
-fn get_current_mt_date() -> String {
-    let now_mt = Utc::now().with_timezone(&Denver);
-    now_mt.format("%Y-%m-%d").to_string()
+static DENVER: TimeZone = jiff::tz::get!("America/Denver");
+
+fn now_mt() -> ZonedDateTime {
+    Timestamp::now().to_zoned_datetime(DENVER.clone())
 }
 
-/// Returns the next midnight in Mountain Time as a UTC DateTime
-fn get_next_midnight_mt() -> DateTime<Utc> {
-    let now_mt = Utc::now().with_timezone(&Denver);
-    let tomorrow = now_mt.date_naive() + chrono::Duration::days(1);
-    let midnight_mt = tomorrow.and_hms_opt(0, 0, 0).unwrap();
-    Denver
-        .from_local_datetime(&midnight_mt)
-        .unwrap()
-        .with_timezone(&Utc)
+/// Returns the current date in Mountain Time as "YYYY-MM-DD"
+fn get_current_mt_date() -> String {
+    now_mt().date().to_string()
+}
+
+/// Returns the next midnight in Mountain Time
+fn get_next_midnight_mt() -> Timestamp {
+    next_midnight_after(&now_mt())
+}
+
+fn next_midnight_after(now: &ZonedDateTime) -> Timestamp {
+    now.tomorrow()
+        .and_then(|tomorrow| tomorrow.start_of_day())
+        .expect("tomorrow's midnight in Denver is representable")
+        .timestamp()
 }
 
 /// Query user's message limit from database
@@ -156,7 +161,7 @@ async fn apply_timeout_and_notify(
             .edit_member(
                 ctx,
                 user_id,
-                EditMember::new().disable_communication_until(timeout_end.to_rfc3339()),
+                EditMember::new().disable_communication_until(timeout_end.to_string()),
             )
             .await;
 
@@ -179,7 +184,7 @@ async fn apply_timeout_and_notify(
                      To have this limit removed, please contact a moderator.",
                     daily_limit,
                     mod_id,
-                    timeout_end.timestamp()
+                    timeout_end.as_second()
                 )
             } else {
                 format!(
@@ -189,7 +194,7 @@ async fn apply_timeout_and_notify(
                      **To opt out:** Use `/message_limit clear` to remove your limit.\n\
                      **To view progress:** Use `/message_limit view` anytime.",
                     daily_limit,
-                    timeout_end.timestamp()
+                    timeout_end.as_second()
                 )
             };
 
@@ -451,10 +456,9 @@ pub async fn view(
 
         let mt_date = get_current_mt_date();
         let next_midnight = get_next_midnight_mt();
-        let now = Utc::now();
-        let duration = next_midnight - now;
-        let hours = duration.num_hours();
-        let minutes = duration.num_minutes() % 60;
+        let duration = next_midnight.duration_since(Timestamp::now());
+        let hours = duration.as_hours();
+        let minutes = duration.as_mins() % 60;
 
         let mut content = String::from("📊 **Message Limit Status**\n");
 
@@ -842,10 +846,9 @@ fn build_view_response(
     is_self: bool,
 ) -> (String, Vec<CreateActionRow>) {
     let next_midnight = get_next_midnight_mt();
-    let now = Utc::now();
-    let duration_until_reset = next_midnight - now;
-    let hours_until_reset = duration_until_reset.num_hours();
-    let minutes_until_reset = duration_until_reset.num_minutes() % 60;
+    let duration_until_reset = next_midnight.duration_since(Timestamp::now());
+    let hours_until_reset = duration_until_reset.as_hours();
+    let minutes_until_reset = duration_until_reset.as_mins() % 60;
 
     let progress_bar = generate_progress_bar(current_count, limit_record.daily_limit);
 
@@ -947,4 +950,35 @@ async fn test_limit_persistence() {
     );
     delete_limit(user, other_guild, false).await.unwrap();
     assert!(query_user_limit(user, other_guild).await.unwrap().is_none());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DENVER, next_midnight_after};
+    use jiff::civil::date;
+
+    #[test]
+    fn next_midnight_is_local_midnight_in_denver() {
+        let evening = date(2026, 11, 27)
+            .at(23, 30, 0, 0)
+            .to_zoned_datetime(DENVER.clone())
+            .unwrap();
+        assert_eq!(
+            next_midnight_after(&evening).to_string(),
+            "2026-11-28T07:00:00Z"
+        );
+    }
+
+    #[test]
+    fn next_midnight_handles_dst_changes() {
+        // Daylight saving ends on 2026-11-01, so midnight that day is still MDT (UTC-6).
+        let before_fall_back = date(2026, 10, 31)
+            .at(12, 0, 0, 0)
+            .to_zoned_datetime(DENVER.clone())
+            .unwrap();
+        assert_eq!(
+            next_midnight_after(&before_fall_back).to_string(),
+            "2026-11-01T06:00:00Z"
+        );
+    }
 }

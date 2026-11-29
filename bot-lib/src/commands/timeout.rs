@@ -1,6 +1,8 @@
-use crate::{data::PoiseContext, utils::GetRelativeTimestamp};
+use crate::{
+    data::PoiseContext,
+    utils::{GetRelativeTimestamp, parse_duration},
+};
 use color_eyre::eyre::{ContextCompat, Result};
-use humantime::parse_duration;
 use poise::serenity_prelude::{EditMember, Mentionable};
 use std::time::Duration;
 
@@ -17,7 +19,7 @@ pub async fn timeout(
     }
 
     let author = ctx.author();
-    let Ok(time) = parse_duration(&time_text) else {
+    let Some(time) = parse_duration(&time_text) else {
         ctx.say("Invalid time format! Say something like '1h' or '3m'")
             .await?;
 
@@ -35,7 +37,7 @@ pub async fn timeout(
         return Ok(());
     }
 
-    let timeout_end = chrono::Utc::now() + time;
+    let timeout_end = jiff::Timestamp::now() + time;
 
     let guild_id = ctx.guild_id().wrap_err("No guild ID?")?;
 
@@ -43,7 +45,7 @@ pub async fn timeout(
         .edit_member(
             ctx,
             author.id,
-            EditMember::new().disable_communication_until(timeout_end.to_rfc3339()),
+            EditMember::new().disable_communication_until(timeout_end.to_string()),
         )
         .await
         .is_err()

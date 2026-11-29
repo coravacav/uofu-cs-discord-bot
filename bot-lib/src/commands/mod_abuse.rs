@@ -1,10 +1,9 @@
 use crate::{
     data::PoiseContext,
-    utils::{GetRelativeTimestamp, SendReplyEphemeral},
+    utils::{GetRelativeTimestamp, SendReplyEphemeral, parse_duration},
 };
 use color_eyre::eyre::{ContextCompat, Result};
 use human_repr::HumanDuration;
-use humantime::parse_duration;
 use poise::{
     CreateReply,
     serenity_prelude::{EditMember, Mentionable, User},
@@ -25,7 +24,7 @@ pub async fn mod_abuse(
             .await;
     }
 
-    let Ok(time) = parse_duration(&time_text) else {
+    let Some(time) = parse_duration(&time_text) else {
         return ctx
             .reply_ephemeral("Invalid time format! Say something like '1h' or '3m'")
             .await;
@@ -43,7 +42,7 @@ pub async fn mod_abuse(
         return ctx.reply_ephemeral("_huh_").await;
     }
 
-    let timeout_end = chrono::Utc::now() + time;
+    let timeout_end = jiff::Timestamp::now() + time;
 
     let guild_id = ctx.guild_id().wrap_err("No guild ID?")?;
 
@@ -51,7 +50,7 @@ pub async fn mod_abuse(
         .edit_member(
             ctx,
             target.id,
-            EditMember::new().disable_communication_until(timeout_end.to_rfc3339()),
+            EditMember::new().disable_communication_until(timeout_end.to_string()),
         )
         .await
         .is_err()

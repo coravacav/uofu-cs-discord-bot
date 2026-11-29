@@ -63,13 +63,13 @@ pub async fn is_stefan(ctx: PoiseContext<'_>) -> Result<bool> {
         return Ok(true);
     }
 
-    let timeout_end = chrono::Utc::now() + Duration::from_secs(300);
+    let timeout_end = jiff::Timestamp::now() + Duration::from_secs(300);
 
     if guild_id
         .edit_member(
             ctx,
             author.id,
-            EditMember::new().disable_communication_until(timeout_end.to_rfc3339()),
+            EditMember::new().disable_communication_until(timeout_end.to_string()),
         )
         .await
         .wrap_err("Failed to edit member")

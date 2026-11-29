@@ -8,7 +8,7 @@
 use crate::{
     commands::is_stefan,
     data::{PoiseContext, with_db},
-    utils::SendReplyEphemeral,
+    utils::{SendReplyEphemeral, format_duration},
 };
 use color_eyre::eyre::{Context, Result, bail, eyre};
 use poise::serenity_prelude::{ConnectionStage, ShardManager};
@@ -131,10 +131,6 @@ pub async fn run_heartbeat(shard_manager: Arc<ShardManager>) {
 
         was_healthy = report.is_healthy();
     }
-}
-
-fn format_duration(duration: Duration) -> String {
-    humantime::format_duration(Duration::from_secs(duration.as_secs())).to_string()
 }
 
 /// Show the bot's uptime, gateway connection and database status
