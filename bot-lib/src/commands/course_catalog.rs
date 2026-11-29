@@ -1,7 +1,5 @@
-use std::sync::Arc;
-
 use crate::{
-    courses::{COURSES, Course, CourseIdent, CourseStatus, get_course},
+    courses::{Course, CourseCatalog, CourseIdent, CourseStatus},
     data::PoiseContext,
     utils::SendReplyEphemeral,
 };
@@ -17,20 +15,21 @@ pub async fn catalog(
     ctx: PoiseContext<'_>,
     #[description = "The course identifier (auto adds \"CS\" if unspecified)"] course_id: String,
 ) -> Result<()> {
-    let Ok(course) = CourseIdent::try_from(course_id.as_str()) else {
+    let catalog = &ctx.data().courses;
+    let Ok(course) = CourseIdent::parse(course_id.as_str(), catalog) else {
         ctx.reply_ephemeral(format!("Please provide a valid course, got `{course_id}`"))
             .await?;
         return Ok(());
     };
 
-    let Some(course) = get_course(&course) else {
+    let Some(course) = catalog.get(&course) else {
         ctx.reply_ephemeral(format!("Could not find a course with id `{course_id}`"))
             .await?;
         return Ok(());
     };
 
-    // Use the shared cached reply helper so we don't rebuild embeds repeatedly.
-    ctx.send(get_or_cache_course_reply(&course)).await?;
+    ctx.send(get_or_cache_course_reply(catalog, &course))
+        .await?;
 
     Ok(())
 }
@@ -68,24 +67,13 @@ fn make_course_reply(course: &Course) -> CreateReply {
 }
 
 /// Return a cached reply for the course if present, otherwise build & cache it.
-fn get_or_cache_course_reply(course: &Course) -> CreateReply {
+fn get_or_cache_course_reply(catalog: &CourseCatalog, course: &Course) -> CreateReply {
     if let Some(message) = &course.cached_message {
         return message.clone();
     }
 
     let message = make_course_reply(course);
-    let course_id = Arc::clone(&course.course_id);
-    let message_copy = message.clone();
-    // Spawn to avoid holding the write lock while constructing the embed above.
-    tokio::spawn(async move {
-        let mut handle = COURSES.write();
-        if let Some(course) = handle.get_mut(&*course_id) {
-            // Only set if still empty to avoid clobbering potential newer value.
-            if course.cached_message.is_none() {
-                course.cached_message = Some(message_copy);
-            }
-        }
-    });
+    catalog.cache_reply(&course.course_id, message.clone());
     message
 }
 
@@ -99,50 +87,28 @@ pub async fn search_catalog(ctx: PoiseContext<'_>, search_string: String) -> Res
         return Ok(());
     }
 
-    let upper_search_string = search_string.to_uppercase();
+    let catalog = &ctx.data().courses;
+    let courses = catalog.search(&search_string, 20);
+    let course_count = courses.len();
 
-    let reply = {
-        let handle = COURSES.read();
-
-        let courses = handle
-            .values()
-            .filter(|course| {
-                [
-                    &*course.course_id as &str,
-                    course.long_name.as_str(),
-                    course.description.as_str(),
-                ]
-                .iter()
-                .any(|string_to_search| {
-                    string_to_search
-                        .to_uppercase()
-                        .contains(&upper_search_string)
-                })
-            })
-            .take(20)
-            .collect_vec();
-
-        let course_count = courses.len();
-
-        match course_count {
-            0 => CreateReply::default()
-                .content(format!("No courses found for \"{search_string}\""))
-                .reply(true)
-                .ephemeral(true),
-            1 => get_or_cache_course_reply(courses.first().unwrap()),
-            _ => CreateReply::default()
-                .content(format!(
-                    "Found (at least) {} courses for \"{}\"\n{}",
-                    course_count,
-                    search_string,
-                    courses
-                        .iter()
-                        .map(|course| format!("`{}`", course.course_id))
-                        .join(" ")
-                ))
-                .reply(true)
-                .ephemeral(true),
-        }
+    let reply = match course_count {
+        0 => CreateReply::default()
+            .content(format!("No courses found for \"{search_string}\""))
+            .reply(true)
+            .ephemeral(true),
+        1 => get_or_cache_course_reply(catalog, &courses[0]),
+        _ => CreateReply::default()
+            .content(format!(
+                "Found (at least) {} courses for \"{}\"\n{}",
+                course_count,
+                search_string,
+                courses
+                    .iter()
+                    .map(|course| format!("`{}`", course.course_id))
+                    .join(" ")
+            ))
+            .reply(true)
+            .ephemeral(true),
     };
 
     ctx.send(reply).await?;

@@ -1,8 +1,6 @@
 use crate::data::PoiseContext;
 use color_eyre::eyre::{ContextCompat, OptionExt, Result, WrapErr};
-use poise::serenity_prelude::{EditMember, GuildId, MessageBuilder, User, UserId};
-
-const SATHYA_USER_ID: UserId = UserId::new(444895960577998860);
+use poise::serenity_prelude::{EditMember, GuildId, MessageBuilder, User};
 
 #[poise::command(
     slash_command,
@@ -12,18 +10,15 @@ const SATHYA_USER_ID: UserId = UserId::new(444895960577998860);
 pub async fn sathya(ctx: PoiseContext<'_>, victim: User) -> Result<()> {
     let author = ctx.author();
     let guild_id = ctx.guild_id().wrap_err("No guild ID?")?;
+    let config = ctx.data().config();
 
-    if author.id != SATHYA_USER_ID {
+    if author.id != config.ids.sathya_user_id {
         ctx.say("You are not Sathya! How dare you.").await?;
         return Ok(());
     }
 
     let author_has_role = author
-        .has_role(
-            ctx,
-            guild_id,
-            ctx.data().config.read().await.ids.bot_react_role_id,
-        )
+        .has_role(ctx, guild_id, config.ids.bot_react_role_id)
         .await?;
 
     if !author_has_role {

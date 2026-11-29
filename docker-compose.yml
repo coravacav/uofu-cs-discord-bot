@@ -10,8 +10,8 @@ services:
     image: uofu-cs-discord-bot:latest
     container_name: kingfisher-bot
     restart: unless-stopped
-    # tini as PID 1: forwards SIGTERM to the bot (which has no signal handler of
-    # its own, so it exits like Ctrl-C did in tmux) and reaps zombies.
+    # tini as PID 1: forwards SIGTERM to the bot (which shuts down its gateway
+    # shards and checkpoints SQLite cleanly) and reaps zombies.
     init: true
     stop_grace_period: 30s
     # The repo checkout is the bot's working directory, exactly like running

@@ -4,9 +4,10 @@ use crate::{
     commands::handle_yeeting,
     data::State,
     handle_starboards::handle_starboards,
+    message_limit::track_message_for_limit,
     text_detection::{kingfisher_reply_reactions, text_detection_and_reaction},
+    utils::ForwardRefToTracing,
 };
-use bot_traits::ForwardRefToTracing;
 use color_eyre::eyre::Result;
 use futures::StreamExt;
 use poise::serenity_prelude::{self as serenity, CreateMessage};
@@ -18,14 +19,16 @@ pub async fn event_handler(
 ) -> Result<()> {
     match event {
         serenity::FullEvent::Message { new_message } => {
+            let config = data.config();
+
             // Wordle bot detection
-            if new_message.author.id == 1211781489931452447
-                && new_message.channel_id != 1397342642617978920
+            if new_message.author.id == config.ids.wordle_bot_id
+                && new_message.channel_id != config.ids.wordle_channel_id
             {
                 let channel_id = new_message.channel_id;
                 let _ = new_message.delete(ctx).await;
 
-                // See if the last message was kingfisher saying Please use the wordle bot and skip sending another if so
+                // Skip sending another reminder if Kingfisher already just sent one.
                 let kingfisher_already_said = channel_id
                     .messages_iter(ctx)
                     .take(2)
@@ -44,8 +47,10 @@ pub async fn event_handler(
                 channel_id
                     .send_message(
                         ctx,
-                        CreateMessage::new()
-                            .content("Please use the wordle bot in <#1397342642617978920>"),
+                        CreateMessage::new().content(format!(
+                            "Please use the wordle bot in <#{}>",
+                            config.ids.wordle_channel_id
+                        )),
                     )
                     .await?;
 
@@ -53,7 +58,7 @@ pub async fn event_handler(
             }
 
             // Track message for limit enforcement
-            crate::track_message_for_limit(ctx, new_message)
+            track_message_for_limit(ctx, &data, new_message)
                 .await
                 .trace_err_ok();
 
@@ -80,17 +85,21 @@ pub async fn event_handler(
 
             {
                 let ctx = ctx.clone();
-                let message = message.clone();
-                tokio::spawn(async move { handle_yeeting(&ctx, &message).await.trace_err_ok() });
+                let data = Arc::clone(&data);
+                let message = Arc::clone(&message);
+                tokio::spawn(
+                    async move { handle_yeeting(&ctx, &data, &message).await.trace_err_ok() },
+                );
             }
 
             {
                 let ctx = ctx.clone();
+                let data = Arc::clone(&data);
                 let reaction_user = reaction.user_id;
                 let reaction = reaction.emoji.clone();
 
                 tokio::spawn(async move {
-                    kingfisher_reply_reactions(&ctx, reaction_user.as_ref(), reaction).await
+                    kingfisher_reply_reactions(&ctx, &data, reaction_user.as_ref(), reaction).await
                 });
             }
 

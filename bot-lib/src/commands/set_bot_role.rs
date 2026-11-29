@@ -1,12 +1,11 @@
 use crate::data::PoiseContext;
 use color_eyre::eyre::{OptionExt, Result, WrapErr};
-use poise::serenity_prelude::RoleId;
 
 #[poise::command(slash_command, rename = "reactme", ephemeral = true, guild_only)]
 pub async fn add_bot_role(ctx: PoiseContext<'_>) -> Result<()> {
     let author = ctx.author();
     let guild = ctx.guild().ok_or_eyre("Couldn't get guild")?.id;
-    let role_id = RoleId::from(ctx.data().config.read().await.ids.bot_react_role_id);
+    let role_id = ctx.data().config().ids.bot_react_role_id;
 
     guild
         .member(ctx, author.id)
@@ -25,7 +24,7 @@ pub async fn add_bot_role(ctx: PoiseContext<'_>) -> Result<()> {
 pub async fn remove_bot_role(ctx: PoiseContext<'_>) -> Result<()> {
     let author = ctx.author();
     let guild = ctx.guild().ok_or_eyre("Couldn't get guild")?.id;
-    let role_id = RoleId::from(ctx.data().config.read().await.ids.bot_react_role_id);
+    let role_id = ctx.data().config().ids.bot_react_role_id;
 
     guild
         .member(ctx, author.id)

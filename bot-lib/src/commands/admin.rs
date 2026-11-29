@@ -1,12 +1,10 @@
-use crate::{commands::is_stefan, data::PoiseContext};
-use color_eyre::eyre::{Context, OptionExt, Result};
-use poise::serenity_prelude::{EditMember, UserId};
+use crate::{commands::is_stefan, data::PoiseContext, utils::TimeoutExt};
+use color_eyre::eyre::{OptionExt, Result};
+use poise::serenity_prelude::UserId;
 
 #[poise::command(
     slash_command,
-    subcommands(
-        "remove_timeout",
-    ),
+    subcommands("remove_timeout"),
     guild_only,
     check = is_stefan
 )]
@@ -18,18 +16,16 @@ pub async fn admin(_ctx: PoiseContext<'_>) -> Result<()> {
 pub async fn remove_timeout(ctx: PoiseContext<'_>, user: UserId) -> Result<()> {
     let guild_id = ctx.guild_id().ok_or_eyre("No guild ID?")?;
 
-    let Ok(_) = guild_id
-        .edit_member(
-            ctx,
-            user,
-            EditMember::new().disable_communication_until(jiff::Timestamp::now().to_string()),
-        )
+    if guild_id
+        .timeout_until(ctx, &user, jiff::Timestamp::now())
         .await
-        .wrap_err("Failed to edit member")
-    else {
+        .is_err()
+    {
         ctx.say("Failed to remove timeout").await?;
         return Ok(());
-    };
+    }
+
+    ctx.say("Removed timeout!").await?;
 
     Ok(())
 }

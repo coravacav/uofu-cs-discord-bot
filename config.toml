@@ -1,12 +1,26 @@
 default_text_detect_cooldown = 45
 bot_react_role_id = 1173465249823850496
 dog_react_role_id = 1271311987057623122
+mod_role_id = 1192863993883279532
 error_notification_user_id = 216767618923757568
+owner_user_id = 216767618923757568
+sathya_user_id = 444895960577998860
+anon_notify_channel_id = 1274560000102236282
+wordle_bot_id = 1211781489931452447
+wordle_channel_id = 1397342642617978920
+politics_channel_id = 1283207974751309914
+course_request_channel_id = 1144767401481736374
+protected_class_categories = [
+    1105656100856025138,
+    1105654574175502376,
+    1105657058424016926,
+    1281025666694910086,
+    1200645054436491356,
+    1105659164119801907,
+]
 default_hit_rate = 0.21
 skip_hit_rate_text = "KINGFISHER PLEASE"
 skip_duration_text = "HIT ME BABY ONE MORE TIME"
-
-class_categories = []
 
 help_text = """
 [KingFisher](<https://github.com/coravacav/uofu-cs-discord-bot>) is an opportunistic comedian (RNG) that was written in [Rust](<https://doc.rust-lang.org/book/>) (the greatest language) for this server (of nerds).

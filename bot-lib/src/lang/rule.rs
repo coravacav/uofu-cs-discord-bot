@@ -1,5 +1,5 @@
 use super::case::{Case, parse_all_cases};
-use bot_traits::ForwardRefToTracing;
+use crate::utils::ForwardRefToTracing;
 use nom::{
     Finish, IResult, Parser, bytes::complete::tag, character::complete::multispace1,
     multi::separated_list1,

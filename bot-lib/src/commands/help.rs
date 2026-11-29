@@ -4,7 +4,7 @@ use color_eyre::eyre::Result;
 /// Displays bot info and available commands
 #[poise::command(slash_command, ephemeral = true)]
 pub async fn help(ctx: PoiseContext<'_>) -> Result<()> {
-    let help_text = ctx.data().config.read().await.help_text.clone();
+    let help_text = ctx.data().config().help_text.clone();
 
     match help_text {
         Some(help_text) => {

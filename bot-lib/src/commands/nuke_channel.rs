@@ -1,4 +1,4 @@
-use std::{fs, path::Path, time::Duration};
+use std::{io::SeekFrom, path::Path, time::Duration};
 
 use color_eyre::eyre::Result;
 use poise::{
@@ -8,11 +8,17 @@ use poise::{
         CreateInteractionResponse, CreateInteractionResponseMessage, GuildChannel,
     },
 };
+use tokio::{
+    fs,
+    io::{AsyncReadExt, AsyncSeekExt},
+};
 
 use crate::{
     commands::{ChannelBackup, backup_channel, is_stefan},
     data::PoiseContext,
 };
+
+const BACKUP_TAIL_BYTES: u64 = 512;
 
 /// Back up a channel (messages + attachments), then replace it with an empty copy
 #[poise::command(slash_command, ephemeral = true, guild_only, check = is_stefan)]
@@ -68,7 +74,7 @@ pub async fn reset_current_channel(ctx: PoiseContext<'_>) -> Result<()> {
     };
 
     let directory = Path::new("extracts").join(backup_directory_name(&channel));
-    let backup_status = if is_complete_backup(&directory) {
+    let backup_status = if is_complete_backup(&directory).await {
         format!("Found a complete backup at `{}`.", directory.display())
     } else {
         format!(
@@ -129,18 +135,37 @@ fn backup_directory_name(channel: &GuildChannel) -> String {
 }
 
 /// `backup_channel` writes the elapsed time as the last line once everything is saved.
-fn is_complete_backup(directory: &Path) -> bool {
-    fs::read_to_string(directory.join("messages.txt")).is_ok_and(|messages| {
-        messages
-            .lines()
-            .last()
-            .is_some_and(|line| line.starts_with("Elapsed time:"))
-    })
+/// Reads only the tail of `messages.txt` so huge archives aren't loaded into memory.
+async fn is_complete_backup(directory: &Path) -> bool {
+    let Ok(mut file) = fs::File::open(directory.join("messages.txt")).await else {
+        return false;
+    };
+    let Ok(metadata) = file.metadata().await else {
+        return false;
+    };
+
+    let start = metadata.len().saturating_sub(BACKUP_TAIL_BYTES);
+    if file.seek(SeekFrom::Start(start)).await.is_err() {
+        return false;
+    }
+
+    let mut tail = Vec::with_capacity((metadata.len() - start) as usize);
+    if file.read_to_end(&mut tail).await.is_err() {
+        return false;
+    }
+
+    String::from_utf8_lossy(&tail)
+        .lines()
+        .last()
+        .is_some_and(|line| line.starts_with("Elapsed time:"))
 }
 
 async fn run_backup(ctx: PoiseContext<'_>, channel: &GuildChannel) -> Result<ChannelBackup> {
+    let notify_channel = ctx.data().config().ids.anon_notify_channel_id;
     backup_channel(
         ctx.serenity_context(),
+        &ctx.data().http,
+        notify_channel,
         channel.id,
         &backup_directory_name(channel),
     )
@@ -308,25 +333,29 @@ mod tests {
         assert_eq!(parse_channel_id("general"), None);
     }
 
-    #[test]
-    fn only_finished_backups_are_complete() {
+    #[tokio::test]
+    async fn only_finished_backups_are_complete() {
         let directory =
             std::env::temp_dir().join(format!("nuke-channel-test-{}", std::process::id()));
-        fs::create_dir_all(&directory).unwrap();
+        fs::create_dir_all(&directory).await.unwrap();
         let messages = directory.join("messages.txt");
 
-        assert!(!is_complete_backup(&directory));
+        assert!(!is_complete_backup(&directory).await);
 
-        fs::write(&messages, "someone (2024-09-23T22:57:27.817Z)\nhi\n\n").unwrap();
-        assert!(!is_complete_backup(&directory));
+        fs::write(&messages, "someone (2024-09-23T22:57:27.817Z)\nhi\n\n")
+            .await
+            .unwrap();
+        assert!(!is_complete_backup(&directory).await);
 
+        let large_prefix = "x".repeat(2048);
         fs::write(
             &messages,
-            "someone (2024-09-23T22:57:27.817Z)\nhi\n\nElapsed time: 1.5s seconds\n",
+            format!("{large_prefix}\nElapsed time: 1.5s seconds\n"),
         )
+        .await
         .unwrap();
-        assert!(is_complete_backup(&directory));
+        assert!(is_complete_backup(&directory).await);
 
-        fs::remove_dir_all(&directory).unwrap();
+        fs::remove_dir_all(&directory).await.unwrap();
     }
 }

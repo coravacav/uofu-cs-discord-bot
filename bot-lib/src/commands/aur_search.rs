@@ -27,7 +27,7 @@ pub async fn aur_search(
         return Ok(());
     }
 
-    let raur = raur::Handle::new();
+    let raur = raur::Handle::new_with_client(ctx.data().http.clone());
 
     let pkgs = raur.search(&search).await?;
 

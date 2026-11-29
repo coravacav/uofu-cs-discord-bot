@@ -1,6 +1,7 @@
 use crate::{
     commands::{get_member, is_stefan},
-    courses::{CourseIdent, get_course},
+    config::Config,
+    courses::CourseIdent,
     data::PoiseContext,
     utils::SendReplyEphemeral,
 };
@@ -12,7 +13,15 @@ use poise::serenity_prelude::{
 };
 use regex::Regex;
 use rustc_hash::FxHashSet;
-use std::{collections::HashMap, fmt::Write, sync::LazyLock, time::Duration};
+use std::{
+    collections::HashMap,
+    fmt::Write,
+    sync::{Arc, LazyLock},
+    time::Duration,
+};
+use tokio::sync::Semaphore;
+
+const MAX_CONCURRENT_CHANNEL_RESETS: usize = 4;
 
 static CLASS_ROLE_REGEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\w+ \d+$").unwrap());
 static CLASS_IDENTIFIER_REGEX: LazyLock<Regex> =
@@ -199,8 +208,6 @@ async fn get_role(ctx: PoiseContext<'_>, course: &CourseIdent) -> Result<GetRole
     Ok(GetRoleResult::Found(joinable_roles.first().unwrap().id))
 }
 
-const MOD_ROLE_ID: RoleId = RoleId::new(1192863993883279532);
-
 #[poise::command(
     slash_command,
     required_permissions = "MANAGE_CHANNELS",
@@ -214,8 +221,10 @@ pub async fn create_class_category(
     skip_creating_role: Option<bool>,
 ) -> Result<()> {
     let guild = ctx.guild().ok_or_eyre("Couldn't get guild")?.id;
+    let catalog = &ctx.data().courses;
+    let mod_role_id = ctx.data().config().ids.mod_role_id;
 
-    let Ok(course) = CourseIdent::try_from(course_id.as_str()) else {
+    let Ok(course) = CourseIdent::parse(course_id.as_str(), catalog) else {
         ctx.reply_ephemeral(format!("Please provide a valid course, got `{course_id}`"))
             .await?;
         return Ok(());
@@ -240,7 +249,8 @@ pub async fn create_class_category(
 
     let role_name = course.get_spaced();
 
-    let (category_name, channel_description) = get_course(&course)
+    let (category_name, channel_description) = catalog
+        .get(&course)
         .map(|course| {
             let mut category_name = format!("{role_name} - {}", course.long_name);
             category_name.truncate(100);
@@ -285,7 +295,7 @@ pub async fn create_class_category(
                     PermissionOverwrite {
                         allow: Permissions::VIEW_CHANNEL,
                         deny: Permissions::empty(),
-                        kind: PermissionOverwriteType::Role(MOD_ROLE_ID),
+                        kind: PermissionOverwriteType::Role(mod_role_id),
                     },
                     PermissionOverwrite {
                         allow: Permissions::empty(),
@@ -451,7 +461,8 @@ mod delete_class_category_tests {
     check = is_stefan
 )]
 pub async fn debug_print_channel_names(ctx: PoiseContext<'_>) -> Result<()> {
-    for channel in get_all_class_general_channels(&ctx).unwrap_or_default() {
+    let config = ctx.data().config();
+    for channel in get_all_class_general_channels(&ctx, &config).unwrap_or_default() {
         tracing::info!("Found channel {}", channel.name);
     }
 
@@ -470,10 +481,18 @@ pub async fn debug_print_channel_names(ctx: PoiseContext<'_>) -> Result<()> {
 pub async fn reset_all_class_categories(ctx: PoiseContext<'_>) -> Result<()> {
     ctx.defer_ephemeral().await?;
 
-    for channel in get_all_class_general_channels(&ctx).unwrap_or_default() {
+    let config = ctx.data().config();
+    let channels = get_all_class_general_channels(&ctx, &config).unwrap_or_default();
+    let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_CHANNEL_RESETS));
+
+    for channel in channels {
         let ctx = ctx.serenity_context().clone();
+        let semaphore = Arc::clone(&semaphore);
 
         tokio::spawn(async move {
+            let Ok(_permit) = semaphore.acquire_owned().await else {
+                return;
+            };
             if let Err(e) = delete_and_replace_channel(ctx, channel).await {
                 tracing::warn!("Failed to delete and replace channel: {:?}", e);
             }
@@ -485,28 +504,22 @@ pub async fn reset_all_class_categories(ctx: PoiseContext<'_>) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn get_all_class_general_channels(ctx: &PoiseContext<'_>) -> Option<Vec<GuildChannel>> {
+pub(crate) fn get_all_class_general_channels(
+    ctx: &PoiseContext<'_>,
+    config: &Config,
+) -> Option<Vec<GuildChannel>> {
     ctx.guild().map(|guild| {
         guild
             .channels
             .values()
-            .filter(|c| c.parent_id.is_some_and(is_parent_category_ok_to_automate))
+            .filter(|c| {
+                c.parent_id
+                    .is_some_and(|parent_id| config.is_category_automatable(parent_id))
+            })
             .filter(|c| !c.name.contains("-resources"))
             .cloned()
             .collect::<Vec<_>>()
     })
-}
-
-pub(crate) fn is_parent_category_ok_to_automate(parent_id: impl Into<u64>) -> bool {
-    !matches!(
-        parent_id.into(),
-        1105656100856025138
-            | 1105654574175502376
-            | 1105657058424016926
-            | 1281025666694910086
-            | 1200645054436491356
-            | 1105659164119801907
-    )
 }
 
 async fn delete_and_replace_channel(ctx: Context, channel: GuildChannel) -> Result<()> {
@@ -546,6 +559,7 @@ async fn delete_and_replace_channel(ctx: Context, channel: GuildChannel) -> Resu
 )]
 pub async fn reset_class_category(ctx: PoiseContext<'_>) -> Result<()> {
     let channel_id = ctx.channel_id();
+    let config = ctx.data().config();
 
     let Some(channel) = channel_id.to_channel(&ctx).await?.guild() else {
         ctx.say("This channel is not in a guild").await?;
@@ -558,7 +572,7 @@ pub async fn reset_class_category(ctx: PoiseContext<'_>) -> Result<()> {
         return Ok(());
     };
 
-    if !is_parent_category_ok_to_automate(parent_id) {
+    if !config.is_category_automatable(parent_id) {
         ctx.say("Channels in this category are not resettable")
             .await?;
 
@@ -603,8 +617,10 @@ pub async fn add_class_role(
     let user = ctx.author();
     let guild_id = ctx.guild_id().unwrap();
     let author = get_member(ctx).await?;
+    let catalog = &ctx.data().courses;
+    let course_request_channel_id = ctx.data().config().ids.course_request_channel_id;
 
-    let Ok(course) = CourseIdent::try_from(course_id.as_str()) else {
+    let Ok(course) = CourseIdent::parse(course_id.as_str(), catalog) else {
         ctx.reply_ephemeral(format!("Please provide a valid course, got `{course_id}`"))
             .await?;
         return Ok(());
@@ -637,7 +653,7 @@ pub async fn add_class_role(
         }
         GetRoleResult::NotFound => {
             ctx.say(format!(
-                "That class does not exist, maybe try <#1144767401481736374>?`{course_id}`"
+                "That class does not exist, maybe try <#{course_request_channel_id}>?`{course_id}`"
             ))
             .await?;
         }
@@ -653,8 +669,9 @@ pub async fn remove_class_role(
     #[description = "The course identifier (auto adds \"CS\" if unspecified)"] course_id: String,
 ) -> Result<()> {
     let author = get_member(ctx).await?;
+    let catalog = &ctx.data().courses;
 
-    let Ok(course) = CourseIdent::try_from(course_id.as_str()) else {
+    let Ok(course) = CourseIdent::parse(course_id.as_str(), catalog) else {
         ctx.reply_ephemeral(format!("Please provide a valid course, got `{course_id}`"))
             .await?;
         return Ok(());

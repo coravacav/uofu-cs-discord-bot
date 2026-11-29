@@ -1,8 +1,6 @@
 use crate::data::PoiseContext;
 use color_eyre::eyre::Result;
-use poise::serenity_prelude::{ChannelId, CreateEmbed, CreateEmbedAuthor, CreateMessage};
-
-const ANON_CHANNEL_ID: ChannelId = ChannelId::new(1274560000102236282);
+use poise::serenity_prelude::{CreateEmbed, CreateEmbedAuthor, CreateMessage};
 
 /// Without posting to chat, send the mods a message.
 ///
@@ -11,6 +9,7 @@ const ANON_CHANNEL_ID: ChannelId = ChannelId::new(1274560000102236282);
 /// Serious uses only.
 #[poise::command(slash_command, ephemeral = true)]
 pub async fn anon_notify(ctx: PoiseContext<'_>, message: String) -> Result<()> {
+    let anon_channel_id = ctx.data().config().ids.anon_notify_channel_id;
     let author = ctx.author();
     let author = CreateEmbedAuthor::new(&author.name).icon_url(
         author
@@ -19,7 +18,7 @@ pub async fn anon_notify(ctx: PoiseContext<'_>, message: String) -> Result<()> {
             .unwrap_or("https://cdn.discordapp.com/embed/avatars/0.png"),
     );
 
-    ANON_CHANNEL_ID
+    anon_channel_id
         .send_message(
             ctx,
             CreateMessage::new().embed(

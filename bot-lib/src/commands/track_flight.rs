@@ -137,7 +137,7 @@ fn flight_progess(
     (traveled_distance / total_distance).clamp(0.0, 1.0)
 }
 
-async fn airport_lookup(api_key: &str, code: &str) -> Result<AirportData> {
+async fn airport_lookup(http: &reqwest::Client, api_key: &str, code: &str) -> Result<AirportData> {
     let searched_iata = IATA_RE_AIRP.is_match(code);
     let searched_icao = ICAO_RE_AIRP.is_match(code);
 
@@ -149,8 +149,7 @@ async fn airport_lookup(api_key: &str, code: &str) -> Result<AirportData> {
         return Err(eyre!("Invalid airport code: {code}"));
     };
 
-    let client = reqwest::Client::new();
-    let response: AirportResponse = client.get(url).send().await?.json().await?;
+    let response: AirportResponse = http.get(url).send().await?.json().await?;
 
     if let Some(err) = response.error {
         return Err(eyre!("API Error: {}", err.message));
@@ -187,8 +186,16 @@ async fn flight_lookup(ctx: PoiseContext<'_>, api_key: &str, code: &str) -> Opti
         return None;
     };
 
-    let client = reqwest::Client::new();
-    let response: FlightResponse = client.get(url).send().await.ok()?.json().await.ok()?;
+    let response: FlightResponse = ctx
+        .data()
+        .http
+        .get(url)
+        .send()
+        .await
+        .ok()?
+        .json()
+        .await
+        .ok()?;
 
     if let Some(err) = response.error {
         ctx.reply(format!("API Error: {}", err.message))
@@ -295,7 +302,7 @@ pub async fn track_flight(ctx: PoiseContext<'_>, search: String) -> Result<()> {
         .field("🛬 Arrival", arr_time_display, false);
 
     if status == "en-route" {
-        let depart_airport = match airport_lookup(&api_key, &dep_code).await {
+        let depart_airport = match airport_lookup(&ctx.data().http, &api_key, &dep_code).await {
             Ok(airport) => airport,
             Err(e) => {
                 ctx.reply(format!(
@@ -306,7 +313,7 @@ pub async fn track_flight(ctx: PoiseContext<'_>, search: String) -> Result<()> {
             }
         };
 
-        let arrival_airport = match airport_lookup(&api_key, &arr_code).await {
+        let arrival_airport = match airport_lookup(&ctx.data().http, &api_key, &arr_code).await {
             Ok(airport) => airport,
             Err(e) => {
                 ctx.reply(format!("Failed to lookup arrival airport {arr_code}: {e}"))

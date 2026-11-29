@@ -1,6 +1,5 @@
 use super::build_history_message;
-use crate::data::PoiseContext;
-use crate::{SayThenDelete, commands::is_stefan, economy::Bank};
+use crate::{commands::is_stefan, data::PoiseContext, economy::Bank, utils::SayThenDelete};
 use color_eyre::eyre::Result;
 use poise::serenity_prelude::{Mentionable, User};
 
@@ -22,13 +21,15 @@ pub async fn bank_admin(_ctx: PoiseContext<'_>) -> Result<()> {
     slash_command,
     ephemeral = true,
     hide_in_help = true,
-    check = is_stefan)]
+    check = is_stefan
+)]
 pub async fn give_charity(
     ctx: PoiseContext<'_>,
     charity_recipient: User,
     amount: i64,
 ) -> Result<()> {
-    Bank::change(
+    let account = Bank::change(
+        &ctx.data().db,
         charity_recipient.id,
         amount,
         String::from("Stefan is very generous"),
@@ -38,7 +39,7 @@ pub async fn give_charity(
     ctx.say(format!(
         "{} has their balance updated to {}",
         charity_recipient.mention(),
-        Bank::get(charity_recipient.id).await?.balance
+        account.balance
     ))
     .await?;
 
@@ -50,7 +51,7 @@ pub async fn give_charity(
 pub async fn inspect_history(ctx: PoiseContext<'_>, user: User) -> Result<()> {
     let user_id = user.id;
 
-    let Some(history) = Bank::get_history(user_id).await? else {
+    let Some(history) = Bank::get_history(&ctx.data().db, user_id).await? else {
         ctx.say("No history found for that user").await?;
         return Ok(());
     };
@@ -65,7 +66,7 @@ pub async fn inspect_history(ctx: PoiseContext<'_>, user: User) -> Result<()> {
 #[poise::command(slash_command, ephemeral = true)]
 pub async fn inspect_balance(ctx: PoiseContext<'_>, user: User) -> Result<()> {
     let user_id = user.id;
-    let account = Bank::get(user_id).await?;
+    let account = Bank::get(&ctx.data().db, user_id).await?;
 
     ctx.say_then_delete(format!(
         "{}'s balance is {}",
@@ -80,7 +81,7 @@ pub async fn inspect_balance(ctx: PoiseContext<'_>, user: User) -> Result<()> {
 /// For stefan only, see the global rankings
 #[poise::command(slash_command, ephemeral = true, check = is_stefan)]
 pub async fn global_rankings(ctx: PoiseContext<'_>) -> Result<()> {
-    let rankings = Bank::global_rankings().await?;
+    let rankings = Bank::global_rankings(&ctx.data().db).await?;
     let mut message_text = String::from("### Global Rankings:\n");
 
     for (user_id, account) in rankings {

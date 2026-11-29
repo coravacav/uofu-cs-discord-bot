@@ -1,15 +1,12 @@
 use crate::{
     data::PoiseContext,
-    utils::{GetRelativeTimestamp, SendReplyEphemeral, parse_duration},
+    utils::{GetRelativeTimestamp, SendReplyEphemeral, TimeoutExt, parse_duration},
 };
 use color_eyre::eyre::{ContextCompat, Result};
 use human_repr::HumanDuration;
-use poise::{
-    CreateReply,
-    serenity_prelude::{EditMember, Mentionable, User},
-};
+use poise::serenity_prelude::{EditMessage, Mentionable, User};
 use rand::prelude::*;
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 #[poise::command(slash_command, required_permissions = "MODERATE_MEMBERS", guild_only)]
 pub async fn mod_abuse(
@@ -42,20 +39,15 @@ pub async fn mod_abuse(
         return ctx.reply_ephemeral("_huh_").await;
     }
 
-    let timeout_end = jiff::Timestamp::now() + time;
-
     let guild_id = ctx.guild_id().wrap_err("No guild ID?")?;
 
-    if guild_id
-        .edit_member(
-            ctx,
-            target.id,
-            EditMember::new().disable_communication_until(timeout_end.to_string()),
-        )
-        .await
-        .is_err()
-    {
-        ctx.say(format!("Everyone laugh at {} with timeout privileges that dared to abuse them (to attempt to kill {}) and then STILL FAIL.", ctx.author().mention(), target.mention())).await?;
+    let Ok((_, timeout_end)) = guild_id.timeout(ctx, &target.id, time).await else {
+        ctx.say(format!(
+            "Everyone laugh at {} with timeout privileges that dared to abuse them (to attempt to kill {}) and then STILL FAIL.",
+            ctx.author().mention(),
+            target.mention()
+        ))
+        .await?;
 
         return Ok(());
     };
@@ -64,7 +56,7 @@ pub async fn mod_abuse(
         .map(|r| format!(" because \"{r}\""))
         .unwrap_or_default();
 
-    let participate_verbiage: [&str; 2] = [
+    let participate_verbiage: [&'static str; 2] = [
         (
             ["sentenced to not participate", "was previously timed out"],
             9,
@@ -81,32 +73,42 @@ pub async fn mod_abuse(
     .unwrap()
     .0;
 
-    let reply_handle = ctx
+    let author_mention = ctx.author().mention();
+    let target_mention = target.mention();
+
+    let mut message = ctx
         .say(format!(
             "❗mod abuse alert❗\n\n{} has been {} by {}{}.\n\nThey will return {}.",
-            target.mention(),
+            target_mention,
             participate_verbiage[0],
-            ctx.author().mention(),
+            author_mention,
             reason,
             timeout_end.discord_relative_timestamp(),
         ))
+        .await?
+        .into_message()
         .await?;
 
-    tokio::time::sleep(time - std::time::Duration::from_secs(1)).await;
-
-    reply_handle
-        .edit(
-            ctx,
-            CreateReply::default().content(format!(
-                "❗mod abuse alert❗\n\n{} {} for {} by {}{}.\n\nThey have since returned.",
-                target.mention(),
-                participate_verbiage[1],
-                time.human_duration(),
-                ctx.author().mention(),
-                reason
-            )),
-        )
-        .await?;
+    // Spawn the follow-up edit using the bot's HTTP client so the command returns
+    // immediately and edits still succeed past Discord's 15-minute interaction token TTL.
+    let http = Arc::clone(&ctx.serenity_context().http);
+    tokio::spawn(async move {
+        tokio::time::sleep(time.saturating_sub(Duration::from_secs(1))).await;
+        let updated = format!(
+            "❗mod abuse alert❗\n\n{} {} for {} by {}{}.\n\nThey have since returned.",
+            target_mention,
+            participate_verbiage[1],
+            time.human_duration(),
+            author_mention,
+            reason
+        );
+        if let Err(error) = message
+            .edit(&http, EditMessage::new().content(updated))
+            .await
+        {
+            tracing::warn!(?error, "Failed to edit mod_abuse message after timeout");
+        }
+    });
 
     Ok(())
 }

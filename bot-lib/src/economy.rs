@@ -1,4 +1,4 @@
-use crate::data::with_db;
+use crate::db::Database;
 use color_eyre::eyre::{OptionExt, Result};
 use poise::serenity_prelude::UserId;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -13,6 +13,12 @@ pub struct Change {
 pub struct BankAccount {
     pub balance: i64,
     pub changes: Vec<Change>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GambleOutcome {
+    InsufficientFunds { balance: i64 },
+    Settled { won: bool, balance: i64 },
 }
 
 fn load_account(conn: &Connection, user_id: u64) -> Result<Option<BankAccount>> {
@@ -43,14 +49,20 @@ fn load_account(conn: &Connection, user_id: u64) -> Result<Option<BankAccount>> 
 pub struct Bank;
 
 impl Bank {
-    pub async fn get(user_id: UserId) -> Result<BankAccount> {
+    pub async fn get(db: &Database, user_id: UserId) -> Result<BankAccount> {
         let user_id = u64::from(user_id);
-        with_db(move |conn| Ok(load_account(conn, user_id)?.unwrap_or_default())).await
+        db.with(move |conn| Ok(load_account(conn, user_id)?.unwrap_or_default()))
+            .await
     }
 
-    pub async fn change(user_id: UserId, amount: i64, reason: String) -> Result<BankAccount> {
+    pub async fn change(
+        db: &Database,
+        user_id: UserId,
+        amount: i64,
+        reason: String,
+    ) -> Result<BankAccount> {
         let user_id = u64::from(user_id);
-        with_db(move |conn| {
+        db.with(move |conn| {
             let tx = conn.transaction()?;
             tx.execute(
                 "INSERT INTO bank_account (user_id, balance) VALUES (?1, ?2) \
@@ -69,13 +81,65 @@ impl Bank {
         .await
     }
 
-    pub async fn get_history(user_id: UserId) -> Result<Option<Vec<Change>>> {
+    /// Atomically verifies `balance >= stake` and settles a gamble inside one transaction.
+    pub async fn settle_gamble(
+        db: &Database,
+        user_id: UserId,
+        stake: i64,
+        won: bool,
+        winnings: i64,
+        reason: String,
+    ) -> Result<GambleOutcome> {
         let user_id = u64::from(user_id);
-        with_db(move |conn| Ok(load_account(conn, user_id)?.map(|account| account.changes))).await
+        let delta = if won { winnings } else { -stake };
+
+        db.with(move |conn| {
+            let tx = conn.transaction()?;
+            let balance: i64 = tx
+                .query_row(
+                    "SELECT balance FROM bank_account WHERE user_id = ?1",
+                    [user_id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .unwrap_or(0);
+
+            if balance < stake {
+                return Ok(GambleOutcome::InsufficientFunds { balance });
+            }
+
+            tx.execute(
+                "INSERT INTO bank_account (user_id, balance) VALUES (?1, ?2) \
+                 ON CONFLICT (user_id) DO UPDATE SET balance = balance + excluded.balance",
+                params![user_id, delta],
+            )?;
+            tx.execute(
+                "INSERT INTO bank_change (user_id, amount, reason) VALUES (?1, ?2, ?3)",
+                params![user_id, delta, reason],
+            )?;
+            let new_balance: i64 = tx.query_row(
+                "SELECT balance FROM bank_account WHERE user_id = ?1",
+                [user_id],
+                |row| row.get(0),
+            )?;
+            tx.commit()?;
+
+            Ok(GambleOutcome::Settled {
+                won,
+                balance: new_balance,
+            })
+        })
+        .await
     }
 
-    pub async fn global_rankings() -> Result<Vec<(UserId, BankAccount)>> {
-        with_db(|conn| {
+    pub async fn get_history(db: &Database, user_id: UserId) -> Result<Option<Vec<Change>>> {
+        let user_id = u64::from(user_id);
+        db.with(move |conn| Ok(load_account(conn, user_id)?.map(|account| account.changes)))
+            .await
+    }
+
+    pub async fn global_rankings(db: &Database) -> Result<Vec<(UserId, BankAccount)>> {
+        db.with(|conn| {
             let rankings = conn
                 .prepare("SELECT user_id, balance FROM bank_account ORDER BY balance DESC")?
                 .query_map([], |row| {
@@ -97,9 +161,9 @@ impl Bank {
 pub struct YeetLeaderboard;
 
 impl YeetLeaderboard {
-    pub async fn increment(user_id: UserId) -> Result<u64> {
+    pub async fn increment(db: &Database, user_id: UserId) -> Result<u64> {
         let user_id = u64::from(user_id);
-        with_db(move |conn| {
+        db.with(move |conn| {
             Ok(conn.query_row(
                 "INSERT INTO yeet_score (user_id, count) VALUES (?1, 1) \
                  ON CONFLICT (user_id) DO UPDATE SET count = count + 1 \
@@ -111,8 +175,8 @@ impl YeetLeaderboard {
         .await
     }
 
-    pub async fn rankings() -> Result<Vec<(UserId, u64)>> {
-        with_db(|conn| {
+    pub async fn rankings(db: &Database) -> Result<Vec<(UserId, u64)>> {
+        db.with(|conn| {
             let rankings = conn
                 .prepare("SELECT user_id, count FROM yeet_score ORDER BY count DESC")?
                 .query_map([], |row| Ok((UserId::new(row.get(0)?), row.get(1)?)))?
@@ -124,42 +188,55 @@ impl YeetLeaderboard {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
-    use super::{Bank, YeetLeaderboard};
+mod tests {
+    use super::{Bank, GambleOutcome, YeetLeaderboard};
+    use crate::db::Database;
     use poise::serenity_prelude::UserId;
 
-    pub(crate) async fn assert_economy_is_persisted_and_ranked() {
-        let first = UserId::new(91_001);
-        let second = UserId::new(91_002);
+    #[tokio::test]
+    async fn economy_is_persisted_and_ranked() {
+        let db = Database::open_in_memory().unwrap();
+        let first = UserId::new(1);
+        let second = UserId::new(2);
 
-        assert_eq!(Bank::get(first).await.unwrap().balance, 0);
+        assert_eq!(Bank::get(&db, first).await.unwrap().balance, 0);
         assert_eq!(
-            Bank::change(first, 5, "income".to_owned())
+            Bank::change(&db, first, 5, "income".to_owned())
                 .await
                 .unwrap()
                 .balance,
             5
         );
         assert_eq!(
-            Bank::change(first, -2, "gamble".to_owned())
+            Bank::settle_gamble(&db, first, 10, false, 0, "too big".to_owned())
                 .await
-                .unwrap()
-                .balance,
-            3
+                .unwrap(),
+            GambleOutcome::InsufficientFunds { balance: 5 }
         );
-        Bank::change(second, 8, "income".to_owned()).await.unwrap();
+        assert_eq!(
+            Bank::settle_gamble(&db, first, 2, false, 0, "gamble".to_owned())
+                .await
+                .unwrap(),
+            GambleOutcome::Settled {
+                won: false,
+                balance: 3,
+            }
+        );
+        Bank::change(&db, second, 8, "income".to_owned())
+            .await
+            .unwrap();
 
-        let history = Bank::get_history(first).await.unwrap().unwrap();
+        let history = Bank::get_history(&db, first).await.unwrap().unwrap();
         assert_eq!(history.len(), 2);
         assert_eq!(history[1].amount, -2);
 
-        let rankings = Bank::global_rankings().await.unwrap();
+        let rankings = Bank::global_rankings(&db).await.unwrap();
         assert_eq!(rankings[0].0, second);
         assert_eq!(rankings[1].0, first);
 
-        assert_eq!(YeetLeaderboard::increment(first).await.unwrap(), 1);
-        assert_eq!(YeetLeaderboard::increment(first).await.unwrap(), 2);
-        assert_eq!(YeetLeaderboard::increment(second).await.unwrap(), 1);
-        assert_eq!(YeetLeaderboard::rankings().await.unwrap()[0], (first, 2));
+        assert_eq!(YeetLeaderboard::increment(&db, first).await.unwrap(), 1);
+        assert_eq!(YeetLeaderboard::increment(&db, first).await.unwrap(), 2);
+        assert_eq!(YeetLeaderboard::increment(&db, second).await.unwrap(), 1);
+        assert_eq!(YeetLeaderboard::rankings(&db).await.unwrap()[0], (first, 2));
     }
 }

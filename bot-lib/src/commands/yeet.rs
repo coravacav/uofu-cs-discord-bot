@@ -1,6 +1,9 @@
-use crate::economy::YeetLeaderboard;
-use crate::{MentionableExt, TimeoutExt, data::PoiseContext, utils::GetRelativeTimestamp};
-use bot_traits::ForwardRefToTracing;
+use crate::{
+    data::{PoiseContext, State},
+    db::Database,
+    economy::YeetLeaderboard,
+    utils::{ForwardRefToTracing, GetRelativeTimestamp, MentionableExt, TimeoutExt},
+};
 use color_eyre::eyre::{OptionExt, Result, bail};
 use itertools::Itertools;
 use parking_lot::Mutex;
@@ -9,10 +12,10 @@ use poise::serenity_prelude::{
     MessageId, ReactionType, User, UserId,
 };
 use rand::RngExt;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use std::{
     num::Saturating,
-    sync::{Arc, LazyLock},
+    sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::{
@@ -62,24 +65,80 @@ pub const YEET_REFRESH_CHARGE_SECONDS: u64 = 3600;
 pub const YEET_VOTING_SECONDS: u64 = 90;
 pub const YEET_PARRY_SECONDS: u64 = 5;
 pub const YEET_PARRY_COOLDOWN_SECONDS: u64 = 60;
+const STARBOARD_EXCLUSION_TTL: Duration = Duration::from_secs(60 * 60 * 24 * 7);
 
-pub(crate) static YEET_MAP: LazyLock<Mutex<FxHashMap<MessageId, Arc<YeetContext>>>> =
-    LazyLock::new(|| Mutex::new(FxHashMap::default()));
-pub(crate) static YEET_STARBOARD_EXCLUSIONS: LazyLock<Mutex<FxHashSet<MessageId>>> =
-    LazyLock::new(|| Mutex::new(FxHashSet::default()));
-pub(crate) static YEET_OPPORTUNITIES: LazyLock<Mutex<Saturating<usize>>> =
-    LazyLock::new(|| Mutex::new(YEET_DEFAULT_OPPORTUNITIES));
-pub(crate) static YEET_PARRY_MAP: LazyLock<Mutex<FxHashMap<UserId, (Instant, u64)>>> =
-    LazyLock::new(|| Mutex::new(FxHashMap::default()));
+pub struct YeetState {
+    active_votes: Mutex<FxHashMap<MessageId, Arc<YeetContext>>>,
+    starboard_exclusions: Mutex<FxHashMap<MessageId, Instant>>,
+    opportunities: Mutex<Saturating<usize>>,
+    parries: Mutex<FxHashMap<UserId, (Instant, u64)>>,
+}
 
-fn has_yeet_opportunities() -> bool {
-    let mut yeet_opportunities = YEET_OPPORTUNITIES.lock();
+impl Default for YeetState {
+    fn default() -> Self {
+        Self {
+            active_votes: Mutex::new(FxHashMap::default()),
+            starboard_exclusions: Mutex::new(FxHashMap::default()),
+            opportunities: Mutex::new(YEET_DEFAULT_OPPORTUNITIES),
+            parries: Mutex::new(FxHashMap::default()),
+        }
+    }
+}
 
-    if yeet_opportunities.0 > 0 {
-        *yeet_opportunities -= 1;
-        true
-    } else {
-        false
+impl YeetState {
+    fn consume_opportunity(&self) -> bool {
+        let mut yeet_opportunities = self.opportunities.lock();
+
+        if yeet_opportunities.0 > 0 {
+            *yeet_opportunities -= 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn recharge_opportunity(&self) {
+        let mut yeet_opportunities = self.opportunities.lock();
+        *yeet_opportunities += 1;
+        *yeet_opportunities = yeet_opportunities.min(YEET_DEFAULT_OPPORTUNITIES);
+    }
+
+    pub fn is_starboard_excluded(&self, message_id: MessageId) -> bool {
+        self.starboard_exclusions.lock().contains_key(&message_id)
+    }
+
+    fn exclude_from_starboard(&self, message_id: MessageId) {
+        let mut exclusions = self.starboard_exclusions.lock();
+        exclusions.retain(|_, recorded_at| recorded_at.elapsed() < STARBOARD_EXCLUSION_TTL);
+        exclusions.insert(message_id, Instant::now());
+    }
+
+    fn record_parry(&self, user_id: UserId) {
+        let mut parries = self.parries.lock();
+        let cooldown = Duration::from_secs(YEET_PARRY_COOLDOWN_SECONDS);
+        parries.retain(|_, (last_time, _)| last_time.elapsed() < cooldown);
+        parries
+            .entry(user_id)
+            .and_modify(|(last_time, attempts)| {
+                if last_time.elapsed() < cooldown {
+                    *attempts += 1;
+                } else {
+                    *last_time = Instant::now();
+                    *attempts = 0;
+                }
+            })
+            .or_insert((Instant::now(), 0));
+    }
+
+    fn consume_parry(&self, victim: UserId) -> bool {
+        let current_instant = Instant::now();
+        self.parries
+            .lock()
+            .remove(&victim)
+            .is_some_and(|(parry_time, attempts)| {
+                current_instant.duration_since(parry_time).as_secs() < YEET_PARRY_SECONDS
+                    && attempts == 0
+            })
     }
 }
 
@@ -152,14 +211,14 @@ async fn meeting_message(ctx: Context, channel_id: ChannelId) -> Result<()> {
 }
 
 pub async fn can_yeet(ctx: PoiseContext<'_>, victim: &User, guild_id: GuildId) -> Result<bool> {
-    let react_role_id = ctx.data().config.read().await.ids.bot_react_role_id;
+    let react_role_id = ctx.data().config().ids.bot_react_role_id;
 
     if !victim.has_role(ctx, guild_id, react_role_id).await? {
         ctx.say("You can't yeet a non reactme user!").await?;
         return Ok(false);
     }
 
-    if !has_yeet_opportunities() {
+    if !ctx.data().yeet.consume_opportunity() {
         ctx.say("No more yeet opportunities available").await?;
         return Ok(false);
     }
@@ -193,7 +252,7 @@ pub async fn yeet(ctx: PoiseContext<'_>, victim: User) -> Result<()> {
         bail!("Couldn't send message announcing yeeting");
     };
 
-    YEET_MAP.lock().insert(
+    ctx.data().yeet.active_votes.lock().insert(
         msg.id,
         YeetContext::new(
             yeeter.id,
@@ -205,50 +264,48 @@ pub async fn yeet(ctx: PoiseContext<'_>, victim: User) -> Result<()> {
         ),
     );
 
-    YEET_STARBOARD_EXCLUSIONS.lock().insert(msg.id);
+    ctx.data().yeet.exclude_from_starboard(msg.id);
 
     ctx.say("Yeeting started!").await?;
 
-    sleep(Duration::from_secs(YEET_VOTING_SECONDS)).await;
+    let state = Arc::clone(ctx.data());
+    let serenity_ctx = ctx.serenity_context().clone();
+    tokio::spawn(async move {
+        sleep(Duration::from_secs(YEET_VOTING_SECONDS)).await;
 
-    if YEET_MAP.lock().remove(&msg.id).is_some() {
-        tokio::spawn({
-            let ctx = ctx.serenity_context().clone();
-            async move { msg.delete(ctx).await }
-        });
+        if state.yeet.active_votes.lock().remove(&msg.id).is_some() {
+            let _ = msg.delete(&serenity_ctx).await;
 
-        if is_yeet_amongus_easter_egg {
-            easter_egg_failure(ctx.serenity_context(), channel_id)
-                .await
-                .ok();
+            if is_yeet_amongus_easter_egg {
+                easter_egg_failure(&serenity_ctx, channel_id).await.ok();
+            }
         }
-    }
+    });
 
     Ok(())
 }
 
 async fn easter_egg_failure(ctx: &Context, channel_id: ChannelId) -> Result<()> {
     channel_id
-    .send_message(
-        ctx,
-        CreateMessage::new().content(
-            "https://cdn.discordapp.com/attachments/1065374082373271655/1286171602525880350/No_one_was_ejected.gif?ex=66ecf025&is=66eb9ea5&hm=ea740fe207b75c6c27852bae83e9724377cfe08d5f523653bf0c6b3cf82b7232&",
-        ),
-    )
-    .await.ok();
+        .send_message(
+            ctx,
+            CreateMessage::new().content(
+                "https://cdn.discordapp.com/attachments/1065374082373271655/1286171602525880350/No_one_was_ejected.gif?ex=66ecf025&is=66eb9ea5&hm=ea740fe207b75c6c27852bae83e9724377cfe08d5f523653bf0c6b3cf82b7232&",
+            ),
+        )
+        .await
+        .ok();
 
     Ok(())
 }
 
-pub async fn update_interval() {
+pub async fn update_interval(state: State) {
     use futures::StreamExt;
 
-    // Every 1 hour, add a yeet opportunity up to the default, tokio interval
+    // Every 1 hour, add a yeet opportunity up to the default.
     IntervalStream::new(interval(Duration::from_secs(YEET_REFRESH_CHARGE_SECONDS)))
         .for_each(|_| async {
-            let mut yeet_opportunities = YEET_OPPORTUNITIES.lock();
-            *yeet_opportunities += 1;
-            *yeet_opportunities = yeet_opportunities.min(YEET_DEFAULT_OPPORTUNITIES);
+            state.yeet.recharge_opportunity();
         })
         .await
 }
@@ -355,7 +412,10 @@ async fn successful_yeet(
     Ok(())
 }
 
-fn should_yeet_someone(message: &Message) -> Option<(Arc<YeetContext>, bool, bool)> {
+fn should_yeet_someone(
+    yeet: &YeetState,
+    message: &Message,
+) -> Option<(Arc<YeetContext>, bool, bool)> {
     let mut did_yay = 0;
     let mut did_nay = 0;
 
@@ -377,29 +437,21 @@ fn should_yeet_someone(message: &Message) -> Option<(Arc<YeetContext>, bool, boo
     let did_nay = did_nay >= YEET_REQUIRED_REACTION_COUNT;
 
     (did_yay || did_nay)
-        .then(|| YEET_MAP.lock().remove(&message.id))
+        .then(|| yeet.active_votes.lock().remove(&message.id))
         .flatten()
         .map(|data| (data, did_yay, did_nay))
 }
 
 // Handle a reaction
-pub async fn handle_yeeting(ctx: &Context, message: &Message) -> Result<()> {
-    let Some((yeet_context, did_yay, did_nay)) = should_yeet_someone(message) else {
+pub async fn handle_yeeting(ctx: &Context, data: &State, message: &Message) -> Result<()> {
+    let Some((yeet_context, did_yay, did_nay)) = should_yeet_someone(&data.yeet, message) else {
         return Ok(());
     };
 
     let duration = yeet_context.start_time.elapsed();
-    let current_instant = Instant::now();
-    let parried = YEET_PARRY_MAP
-        .lock()
-        .remove(&yeet_context.victim)
-        .map(|(parry_time, attempts)| {
-            (current_instant - parry_time).as_secs() < YEET_PARRY_SECONDS && attempts == 0
-        })
-        .unwrap_or(false);
+    let parried = data.yeet.consume_parry(yeet_context.victim);
 
-    // This are costly api calls.
-
+    // These are costly API calls.
     let (yay, nay) = join!(
         tokio::spawn({
             let ctx = ctx.clone();
@@ -493,7 +545,9 @@ pub async fn handle_yeeting(ctx: &Context, message: &Message) -> Result<()> {
         }
     };
 
-    save_to_yeet_leaderboard(targets).await.trace_err_ok();
+    save_to_yeet_leaderboard(&data.db, targets)
+        .await
+        .trace_err_ok();
 
     for &target in targets {
         let shooters = shooters.clone();
@@ -528,9 +582,9 @@ pub async fn handle_yeeting(ctx: &Context, message: &Message) -> Result<()> {
     Ok(())
 }
 
-async fn save_to_yeet_leaderboard(targets: &[UserId]) -> Result<()> {
+async fn save_to_yeet_leaderboard(db: &Database, targets: &[UserId]) -> Result<()> {
     for &target in targets {
-        YeetLeaderboard::increment(target).await?;
+        YeetLeaderboard::increment(db, target).await?;
     }
 
     Ok(())
@@ -541,7 +595,7 @@ async fn save_to_yeet_leaderboard(targets: &[UserId]) -> Result<()> {
 pub async fn yeet_leaderboard(ctx: PoiseContext<'_>) -> Result<()> {
     let mut message_text = String::from("### Yeet leaderboard:\n");
 
-    for (user_id, count) in YeetLeaderboard::rankings().await? {
+    for (user_id, count) in YeetLeaderboard::rankings(&ctx.data().db).await? {
         message_text.push_str(&format!("{}: {}\t", user_id.mention(), count));
     }
 
@@ -554,20 +608,7 @@ pub async fn yeet_leaderboard(ctx: PoiseContext<'_>) -> Result<()> {
 /// If you do it more than once a minute, it will fail :)
 #[poise::command(slash_command, ephemeral = true)]
 pub async fn parry(ctx: PoiseContext<'_>) -> Result<()> {
-    let user = ctx.author();
-
-    YEET_PARRY_MAP
-        .lock()
-        .entry(user.id)
-        .and_modify(|(last_time, attempts)| {
-            if last_time.elapsed() < Duration::from_secs(YEET_PARRY_COOLDOWN_SECONDS) {
-                *attempts += 1;
-            } else {
-                *last_time = Instant::now();
-                *attempts = 0;
-            }
-        })
-        .or_insert((Instant::now(), 0));
+    ctx.data().yeet.record_parry(ctx.author().id);
 
     ctx.say("You're now parrying for the next 5 seconds")
         .await?;

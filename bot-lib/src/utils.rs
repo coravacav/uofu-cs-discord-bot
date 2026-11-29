@@ -1,9 +1,39 @@
-use color_eyre::eyre::Result;
+use color_eyre::eyre::{Context, Result};
+use itertools::Itertools;
 use jiff::{Span, SpanRelativeTo, SpanRound, Timestamp, Unit};
-use poise::CreateReply;
-use std::time::Duration;
+use poise::{
+    CreateReply,
+    serenity_prelude::{CacheHttp, EditMember, GuildId, Member, Mentionable, UserId},
+};
+use std::{fmt::Debug, time::Duration};
 
 use crate::data::PoiseContext;
+
+/// Forwards `Result` errors to `tracing::error!` inline in call chains.
+pub trait ForwardRefToTracing<T, E> {
+    fn trace_err(self) -> Result<T, E>;
+    fn trace_err_ok(self) -> Option<T>;
+}
+
+impl<T, E> ForwardRefToTracing<T, E> for Result<T, E>
+where
+    E: Debug,
+{
+    fn trace_err(self) -> Result<T, E> {
+        self.map_err(|e| {
+            tracing::error!("{:?}", e);
+            e
+        })
+    }
+
+    fn trace_err_ok(self) -> Option<T> {
+        self.map_err(|e| {
+            tracing::error!("{:?}", e);
+            e
+        })
+        .ok()
+    }
+}
 
 pub trait GetRelativeTimestamp {
     fn discord_relative_timestamp(&self) -> String;
@@ -55,6 +85,79 @@ impl SendReplyEphemeral for PoiseContext<'_> {
         self.send(reply).await?;
 
         Ok(())
+    }
+}
+
+pub(crate) trait SayThenDelete {
+    async fn say_then_delete(self, message: impl Into<String>) -> Result<()>;
+}
+
+impl SayThenDelete for PoiseContext<'_> {
+    async fn say_then_delete(self, message: impl Into<String>) -> Result<()> {
+        let message = self.say(message).await?.into_message().await?;
+
+        let ctx = self.serenity_context().clone();
+
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(15)).await;
+            message.delete(ctx).await.ok();
+        });
+
+        Ok(())
+    }
+}
+
+pub(crate) trait TimeoutExt {
+    async fn timeout(
+        &self,
+        cache: impl CacheHttp,
+        target: &UserId,
+        duration: Duration,
+    ) -> Result<(Member, Timestamp)>;
+
+    async fn timeout_until(
+        &self,
+        cache: impl CacheHttp,
+        target: &UserId,
+        until: Timestamp,
+    ) -> Result<Member>;
+}
+
+impl TimeoutExt for GuildId {
+    async fn timeout(
+        &self,
+        cache: impl CacheHttp,
+        target: &UserId,
+        duration: Duration,
+    ) -> Result<(Member, Timestamp)> {
+        let timeout_end = Timestamp::now() + duration;
+        let member = self.timeout_until(cache, target, timeout_end).await?;
+        Ok((member, timeout_end))
+    }
+
+    async fn timeout_until(
+        &self,
+        cache: impl CacheHttp,
+        target: &UserId,
+        until: Timestamp,
+    ) -> Result<Member> {
+        self.edit_member(
+            cache,
+            target,
+            EditMember::new().disable_communication_until(until.to_string()),
+        )
+        .await
+        .wrap_err("Failed to edit member")
+    }
+}
+
+pub(crate) trait MentionableExt {
+    fn mention_all(&self) -> String;
+}
+
+impl<T: Mentionable> MentionableExt for [T] {
+    fn mention_all(&self) -> String {
+        self.iter().map(|item| item.mention().to_string()).join(" ")
     }
 }
 

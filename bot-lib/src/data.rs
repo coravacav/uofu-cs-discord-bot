@@ -1,100 +1,54 @@
-use crate::config::Config;
-use color_eyre::eyre::{Error, Result, bail};
-use parking_lot::Mutex;
-use rusqlite::Connection;
-use std::sync::LazyLock;
-use std::time::Duration;
+use crate::{
+    commands::{BankIncomeState, ClipThatState, YeetState},
+    config::{Config, ReplyCooldowns},
+    courses::CourseCatalog,
+    db::Database,
+    message_limit::MessageLimitCache,
+    starboard::StarboardLocks,
+    text_detection::LastReplyStore,
+};
+use color_eyre::eyre::{Error, Result, WrapErr};
+use parking_lot::RwLock;
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
+    time::{Duration, Instant},
 };
-use tokio::sync::RwLock;
 
-/// Schema migrations, applied in order; `PRAGMA user_version` records how many
-/// have run. Never edit a migration that has been deployed, append a new one.
-const MIGRATIONS: &[&str] = &[include_str!("../migrations/0001_initial.sql")];
-
-#[cfg(not(test))]
-const DEFAULT_DB_PATH: &str = "db/kingfisher.sqlite";
-
-static DB: LazyLock<Mutex<Connection>> =
-    LazyLock::new(|| Mutex::new(open_db().expect("Failed to open the SQLite database")));
-
-/// Opens and migrates the database now, so a bad path or schema fails at startup.
-pub fn setup_db() {
-    LazyLock::force(&DB);
-}
-
-fn open_db() -> Result<Connection> {
-    #[cfg(not(test))]
-    let mut conn = {
-        let path = std::env::var_os("KINGFISHER_DB_PATH")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(DEFAULT_DB_PATH));
-
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-
-        tracing::info!(path = %path.display(), "opening SQLite database");
-        Connection::open(path)?
-    };
-
-    #[cfg(test)]
-    let mut conn = Connection::open_in_memory()?;
-
-    conn.pragma_update(None, "foreign_keys", true)?;
-    conn.busy_timeout(Duration::from_secs(5))?;
-    migrate(&mut conn)?;
-
-    Ok(conn)
-}
-
-fn migrate(conn: &mut Connection) -> Result<()> {
-    let tx = conn.transaction()?;
-    let version: usize = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
-
-    let Some(pending) = MIGRATIONS.get(version..) else {
-        bail!(
-            "database schema version {version} is newer than this build supports ({})",
-            MIGRATIONS.len()
-        );
-    };
-
-    for migration in pending {
-        tx.execute_batch(migration)?;
-    }
-    tx.pragma_update(None, "user_version", MIGRATIONS.len())?;
-    tx.commit()?;
-
-    Ok(())
-}
-
-/// Runs `f` with exclusive access to the database on the blocking thread pool.
-pub(crate) async fn with_db<T: Send + 'static>(
-    f: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
-) -> Result<T> {
-    tokio::task::spawn_blocking(move || f(&mut DB.lock())).await?
-}
-
-/// The global state of the bot
-/// Arc because I can't be arsed.
+/// Shared application state accessible across commands, events, and background tasks.
 pub type State = Arc<RawAppState>;
 
 pub struct RawAppState {
-    pub config: Arc<RwLock<Config>>,
-    /// Config file watcher that refreshes the config if it changes
-    ///
-    /// Attached to the AppState to keep the watcher alive
+    config: Arc<RwLock<Arc<Config>>>,
+    pub db: Database,
+    pub http: reqwest::Client,
+    pub started_at: Instant,
+    pub courses: CourseCatalog,
+    pub reply_cooldowns: Arc<ReplyCooldowns>,
+    pub last_reply_by_user: LastReplyStore,
+    pub starboard_locks: StarboardLocks,
+    pub yeet: YeetState,
+    pub bank_income: BankIncomeState,
+    pub clip_that: ClipThatState,
+    pub message_limits: MessageLimitCache,
+    /// Config file watcher that refreshes the config if it changes.
+    /// Attached to `RawAppState` to keep the watcher alive.
     _watcher: notify::RecommendedWatcher,
-    /// The path to the config file.
-    /// This is to allow for saving / reloading the config.
+    /// Path to the config file on disk.
     pub config_path: Box<Path>,
 }
 
 impl RawAppState {
-    pub fn new(config: Config, config_path: PathBuf) -> Result<RawAppState> {
-        let config = Arc::new(RwLock::new(config));
+    pub fn new(config: Config, config_path: PathBuf, db: Database) -> Result<RawAppState> {
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30))
+            .build()
+            .wrap_err("Failed to build shared HTTP client")?;
+
+        let message_limits = MessageLimitCache::load(&db)?;
+        let config = Arc::new(RwLock::new(Arc::new(config)));
+        let reply_cooldowns = Arc::new(ReplyCooldowns::default());
 
         use notify::{
             Event, EventKind, RecursiveMode, Watcher,
@@ -102,13 +56,14 @@ impl RawAppState {
         };
 
         let config_clone = Arc::clone(&config);
+        let cooldowns_clone = Arc::clone(&reply_cooldowns);
         let reload_config_path = config_path.clone();
         let config_path: Box<Path> = config_path.into_boxed_path();
 
         // Close(Write) is what Linux inotify reports for a local write, but
         // Docker Desktop bind mounts (and macOS FSEvents) only surface data
-        // modifications, so reload on those too. A partial write that fails to
-        // parse is ignored by `reload`, and the next event picks up the rest.
+        // modifications, so reload on those too. Parse outside the lock so a
+        // slow/failing reload never blocks readers.
         let mut watcher = notify::recommended_watcher(move |res| match res {
             Ok(Event {
                 kind:
@@ -118,24 +73,53 @@ impl RawAppState {
             }) => {
                 tracing::info!("config changed, reloading...");
 
-                config_clone.blocking_write().reload(&*reload_config_path);
+                match Config::create_from_file(&reload_config_path) {
+                    Ok(new_config) => {
+                        cooldowns_clone.retain_configured(&new_config);
+                        *config_clone.write() = Arc::new(new_config);
+                        tracing::info!("config reloaded");
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            ?error,
+                            path = %reload_config_path.display(),
+                            "Failed to reload config, keeping previous configuration"
+                        );
+                    }
+                }
             }
             Err(e) => tracing::error!("watch error: {:?}", e),
             _ => {}
         })
-        .expect("Failed to create file watcher");
+        .wrap_err("Failed to create config file watcher")?;
 
         watcher
             .watch(&config_path, RecursiveMode::NonRecursive)
-            .expect("Failed to watch config file");
+            .wrap_err("Failed to watch config file")?;
 
         Ok(RawAppState {
             config,
+            db,
+            http,
+            started_at: Instant::now(),
+            courses: CourseCatalog::default(),
+            reply_cooldowns,
+            last_reply_by_user: LastReplyStore::default(),
+            starboard_locks: StarboardLocks::default(),
+            yeet: YeetState::default(),
+            bank_income: BankIncomeState::default(),
+            clip_that: ClipThatState::default(),
+            message_limits,
             _watcher: watcher,
             config_path,
         })
     }
+
+    /// Returns a lock-free snapshot of the current configuration.
+    pub fn config(&self) -> Arc<Config> {
+        Arc::clone(&self.config.read())
+    }
 }
 
-// User data, which is stored and accessible in all command invocations
+// User data, which is stored and accessible in all command invocations.
 pub type PoiseContext<'a> = poise::Context<'a, State, Error>;

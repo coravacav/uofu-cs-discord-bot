@@ -1,10 +1,6 @@
+use crate::{data::PoiseContext, text_detection::KingfisherReplyMetadata};
 use color_eyre::eyre::Result;
 use poise::serenity_prelude::EditMessage;
-
-use crate::{
-    data::PoiseContext,
-    text_detection::{KINGFISHER_REPLY_LAST_BY_USER, KingfisherReplyMetadata},
-};
 
 /// Use this command to change the reply that kingfisher made to you last.
 ///
@@ -17,10 +13,8 @@ pub async fn reroll_reply(ctx: PoiseContext<'_>) -> Result<()> {
         message_id,
         channel_id,
         response,
-    }) = KINGFISHER_REPLY_LAST_BY_USER
-        .lock()
-        .get(&author.id)
-        .cloned()
+        ..
+    }) = ctx.data().last_reply_by_user.get(&author.id)
     else {
         ctx.say("No reply to reroll").await?;
 

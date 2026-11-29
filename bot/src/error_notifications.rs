@@ -5,10 +5,10 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use bot_lib::config::Config;
+use bot_lib::data::State;
 use poise::serenity_prelude::{ChannelId, CreateMessage, EditMessage, Http, MessageId, UserId};
 use tokio::{
-    sync::{RwLock, mpsc},
+    sync::mpsc,
     time::{Instant, MissedTickBehavior},
 };
 use tracing::{
@@ -108,7 +108,7 @@ where
 }
 
 impl ErrorNotificationWorker {
-    pub async fn run(mut self, http: Arc<Http>, config: Arc<RwLock<Config>>) {
+    pub async fn run(mut self, http: Arc<Http>, state: State) {
         let mut incidents = HashMap::<ErrorCallsite, Incident>::new();
         let mut edit_interval = tokio::time::interval(EDIT_DEBOUNCE);
         edit_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -120,7 +120,7 @@ impl ErrorNotificationWorker {
                         break;
                     };
 
-                    let recipient = config.read().await.ids.error_notification_user_id;
+                    let recipient = state.config().ids.error_notification_user_id;
                     let Some(recipient) = recipient else {
                         incidents.clear();
                         continue;

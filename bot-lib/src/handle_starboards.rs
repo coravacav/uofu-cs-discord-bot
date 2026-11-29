@@ -8,61 +8,53 @@ pub async fn handle_starboards(
     message: &Message,
     reaction: &Reaction,
 ) -> Result<()> {
-    if is_message_too_recent(&message.timestamp) || is_message_yeet(message) {
+    if is_message_too_old(&message.timestamp) || data.yeet.is_starboard_excluded(message.id) {
         return Ok(());
     }
 
-    let config = data.config.read().await;
+    let config = data.config();
 
-    let futures = config.starboards.iter().map(|starboard| async {
-        match Starboard::has_recent_message(message.id).await {
-            Ok(true) => return,
-            Ok(false) => {}
-            Err(error) => {
-                tracing::error!(
-                    ?error,
-                    message_link = %message.link(),
-                    "Failed to check whether a message was already starboarded"
-                );
-                return;
-            }
-        }
+    let matching_starboard = config
+        .starboards
+        .iter()
+        .find(|starboard| starboard.does_starboard_apply(message, reaction));
 
-        if !starboard.does_starboard_apply(message, reaction) {
-            return;
-        }
+    let Some(starboard) = matching_starboard else {
+        return Ok(());
+    };
 
-        if let Err(error) = Starboard::insert_recent_message(message.id).await {
+    let claimed = match Starboard::claim_recent_message(&data.db, message.id).await {
+        Ok(claimed) => claimed,
+        Err(error) => {
             tracing::error!(
                 ?error,
                 message_link = %message.link(),
                 "Failed to claim a message for the starboard"
             );
-            return;
+            return Ok(());
         }
+    };
 
-        if let Err(error) = starboard.reply(ctx, message, &reaction.emoji).await {
-            tracing::error!(
-                ?error,
-                message_link = %message.link(),
-                starboard_channel_id = starboard.channel_id,
-                "Failed to send a claimed message to the starboard"
-            );
-        }
-    });
+    if !claimed {
+        return Ok(());
+    }
 
-    futures::future::join_all(futures).await;
+    if let Err(error) = starboard
+        .reply(ctx, &data.starboard_locks, message, &reaction.emoji)
+        .await
+    {
+        tracing::error!(
+            ?error,
+            message_link = %message.link(),
+            starboard_channel_id = %starboard.channel_id,
+            "Failed to send a claimed message to the starboard"
+        );
+    }
 
     Ok(())
 }
 
-fn is_message_too_recent(message_timestamp: &Timestamp) -> bool {
+fn is_message_too_old(message_timestamp: &Timestamp) -> bool {
     message_timestamp.unix_timestamp()
         < (jiff::Timestamp::now() - jiff::SignedDuration::from_hours(24 * 7)).as_second()
-}
-
-fn is_message_yeet(message: &Message) -> bool {
-    crate::commands::YEET_STARBOARD_EXCLUSIONS
-        .lock()
-        .contains(&message.id)
 }

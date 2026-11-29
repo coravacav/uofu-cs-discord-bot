@@ -10,7 +10,6 @@ color-eyre = { workspace = true }
 poise = { workspace = true }
 serenity = { workspace = true }
 tracing = { workspace = true }
-bot-traits = { workspace = true }
 rand = { workspace = true }
 itertools = { workspace = true }
 notify = { workspace = true }

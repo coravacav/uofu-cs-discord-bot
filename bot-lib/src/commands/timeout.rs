@@ -1,10 +1,13 @@
 use crate::{
     data::PoiseContext,
-    utils::{GetRelativeTimestamp, parse_duration},
+    utils::{GetRelativeTimestamp, TimeoutExt, parse_duration},
 };
 use color_eyre::eyre::{ContextCompat, Result};
-use poise::serenity_prelude::{EditMember, Mentionable};
-use std::time::Duration;
+use poise::serenity_prelude::Mentionable;
+use std::{sync::Arc, time::Duration};
+
+/// Discord interaction tokens expire after 15 minutes; skip deferred deletion beyond that.
+const MAX_EPHEMERAL_DELETE_DELAY: Duration = Duration::from_secs(14 * 60);
 
 #[poise::command(slash_command, ephemeral = true, guild_only)]
 pub async fn timeout(
@@ -37,19 +40,9 @@ pub async fn timeout(
         return Ok(());
     }
 
-    let timeout_end = jiff::Timestamp::now() + time;
-
     let guild_id = ctx.guild_id().wrap_err("No guild ID?")?;
 
-    if guild_id
-        .edit_member(
-            ctx,
-            author.id,
-            EditMember::new().disable_communication_until(timeout_end.to_string()),
-        )
-        .await
-        .is_err()
-    {
+    let Ok((_, timeout_end)) = guild_id.timeout(ctx, &author.id, time).await else {
         ctx.say("Failed to time out! Ur too powerful :(").await?;
         return Ok(());
     };
@@ -66,32 +59,27 @@ pub async fn timeout(
     }
 
     // Skip the notification if the timeout is less than 3 seconds to avoid flickering
-    if time < std::time::Duration::from_secs(3) {
+    if time < Duration::from_secs(3) {
         return Ok(());
     }
 
-    let reply_handle = ctx
-        .say(format!(
-            "{} has timed themselves out. They will return {}",
-            author.mention(),
-            // Snippet to get nick < global name < name
-            // guild_id
-            //     .member(ctx, author.id)
-            //     .await?
-            //     .nick
-            //     .unwrap_or_else(|| {
-            //         author
-            //             .global_name
-            //             .clone()
-            //             .unwrap_or_else(|| author.name.clone())
-            //     }),
-            timeout_end.discord_relative_timestamp(),
-        ))
-        .await?;
+    ctx.say(format!(
+        "{} has timed themselves out. They will return {}",
+        author.mention(),
+        timeout_end.discord_relative_timestamp(),
+    ))
+    .await?;
 
-    tokio::time::sleep(time - std::time::Duration::from_secs(1)).await;
-
-    reply_handle.delete(ctx).await.ok();
+    if time <= MAX_EPHEMERAL_DELETE_DELAY
+        && let poise::Context::Application(app_ctx) = ctx
+    {
+        let interaction = app_ctx.interaction.clone();
+        let http = Arc::clone(&ctx.serenity_context().http);
+        tokio::spawn(async move {
+            tokio::time::sleep(time.saturating_sub(Duration::from_secs(1))).await;
+            let _ = interaction.delete_response(&http).await;
+        });
+    }
 
     Ok(())
 }

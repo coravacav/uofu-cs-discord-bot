@@ -1,15 +1,18 @@
 [workspace]
 resolver = "2"
-members = ["bot", "bot-lib", "bot-traits"]
+members = ["bot", "bot-lib"]
 
 [profile.release]
 debug = 0
 
 [workspace.dependencies]
 tokio = { version = "1", default-features = false, features = [
-    "rt",
+    "fs",
+    "io-util",
     "macros",
+    "rt",
     "rt-multi-thread",
+    "signal",
 ] }
 tracing-subscriber = { version = "0.3", features = [
     "env-filter",
@@ -25,7 +28,6 @@ serenity = { version = "0.12.5", default-features = false, features = [
 ] }
 tracing = "0.1"
 bot-lib = { path = 'bot-lib' }
-bot-traits = { path = 'bot-traits' }
 rand = "0.10"
 serde = { version = "1", default-features = false, features = ["derive", "rc"] }
 itertools = "0.15"

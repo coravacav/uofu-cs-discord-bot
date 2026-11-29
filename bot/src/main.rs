@@ -3,8 +3,8 @@ use std::{path::PathBuf, sync::Arc};
 use bot_lib::{
     commands::*,
     config,
-    data::{RawAppState, State, setup_db},
-    debug_force_starboard, debug_sql,
+    data::{RawAppState, State},
+    db::Database,
     event_handler::event_handler,
     health,
 };
@@ -68,15 +68,12 @@ async fn main() -> Result<()> {
     let _ = dotenv();
     color_eyre::install()?;
 
-    #[cfg(not(debug_assertions))]
-    bot_lib::update_course_list();
-
     let (error_notification_layer, error_notification_worker) = error_notifications::new();
     tracing_subscriber::registry()
         .with(tracing_subscriber::fmt::layer().compact().with_filter(
             tracing_subscriber::filter::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
                 tracing_subscriber::filter::EnvFilter::new(
-                    "serenity::gateway::shard=off,serenity=warn,bot=info,bot-lib=info",
+                    "serenity::gateway::shard=off,serenity=warn,bot=info,bot_lib=info",
                 )
             }),
         ))
@@ -92,14 +89,17 @@ async fn main() -> Result<()> {
         config_path.display()
     ))?;
 
-    setup_db();
+    let db = Database::open_default().wrap_err("Failed to open SQLite database")?;
+    let state = Arc::new(RawAppState::new(config, config_path, db)?);
 
+    let setup_state = Arc::clone(&state);
     let framework = poise::Framework::builder()
         .options(poise::FrameworkOptions {
             commands: vec![
                 add_bot_role(),
                 add_class_role(),
                 add_dog_role(),
+                admin(),
                 anon_notify(),
                 aur_search(),
                 backup_and_nuke_channel(),
@@ -134,7 +134,7 @@ async fn main() -> Result<()> {
                 sathya(),
                 search_catalog(),
                 send_feedback(),
-                health::status(),
+                status(),
                 timeout(),
                 yeet_leaderboard(),
                 yeet(),
@@ -175,8 +175,8 @@ async fn main() -> Result<()> {
             ..Default::default()
         })
         .setup(move |ctx, _ready, framework| {
-            tokio::spawn(async { update_interval().await });
-            tokio::spawn(health::run_heartbeat(Arc::clone(framework.shard_manager())));
+            let state = Arc::clone(&setup_state);
+            let shard_manager = Arc::clone(framework.shard_manager());
             let http = Arc::clone(&ctx.http);
 
             Box::pin(async move {
@@ -184,14 +184,18 @@ async fn main() -> Result<()> {
                 // Restarting discord for new commands is plenty fine (or just waiting for the cache bust).
                 poise::builtins::register_globally(ctx, &framework.options().commands).await?;
 
-                let state = Arc::new(RawAppState::new(config, config_path).unwrap());
-                tokio::spawn(error_notification_worker.run(http, Arc::clone(&state.config)));
+                #[cfg(not(debug_assertions))]
+                bot_lib::update_course_list(Arc::clone(&state));
+
+                tokio::spawn(update_interval(Arc::clone(&state)));
+                tokio::spawn(health::run_heartbeat(shard_manager, state.db.clone()));
+                tokio::spawn(error_notification_worker.run(http, Arc::clone(&state)));
 
                 Ok(state)
             })
         });
 
-    let client = serenity::ClientBuilder::new(
+    let mut client = serenity::ClientBuilder::new(
         token,
         serenity::GatewayIntents::non_privileged()
             | serenity::GatewayIntents::MESSAGE_CONTENT
@@ -200,53 +204,63 @@ async fn main() -> Result<()> {
             | serenity::GatewayIntents::GUILD_MESSAGES,
     )
     .framework(framework.build())
-    .await;
-
-    notify_on_executable_update()?;
+    .await
+    .wrap_err("Failed to build Discord client (serenity)")?;
 
     if dry_run {
         println!("Bot setup worked, dry run enabled, exiting");
+        state.db.checkpoint_truncate();
         return Ok(());
     }
 
+    let shard_manager = Arc::clone(&client.shard_manager);
+    tokio::spawn(async move {
+        wait_for_shutdown_signal().await;
+        tracing::info!("Shutdown signal received, closing gateway shards...");
+        shard_manager.shutdown_all().await;
+    });
+
     tracing::info!("Starting bot");
 
-    client
-        .wrap_err("Failed to start bot (serenity)")?
+    let run_result = client
         .start()
         .await
-        .wrap_err("Failed to start bot (startup / runtime)")
+        .wrap_err("Failed to start bot (startup / runtime)");
+
+    state.db.checkpoint_truncate();
+    health::reset();
+
+    run_result
 }
 
-fn notify_on_executable_update() -> Result<()> {
-    use notify::EventKind;
-    use notify::RecursiveMode::NonRecursive;
-    use notify::Watcher;
-    use notify::event::CreateKind;
+async fn wait_for_shutdown_signal() {
+    let ctrl_c = async {
+        if let Err(error) = tokio::signal::ctrl_c().await {
+            tracing::warn!(?error, "Failed to install Ctrl-C signal handler");
+            std::future::pending::<()>().await;
+        }
+    };
 
-    let current_exe = std::env::current_exe()?;
-    let directory = current_exe.parent().unwrap().to_owned();
-
-    let mut watcher = notify::recommended_watcher(move |res| match res {
-        Ok(notify::Event {
-            kind: EventKind::Create(CreateKind::File),
-            paths,
-            ..
-        }) => {
-            if let Some(true) = paths.first().map(|p| p == &current_exe) {
-                tracing::info!("executable updated!");
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(error) => {
+                tracing::warn!(?error, "Failed to install SIGTERM signal handler");
+                std::future::pending::<()>().await;
             }
         }
-        Err(e) => tracing::error!("watch error: {:?}", e),
-        _ => {}
-    })?;
+    };
 
-    watcher.watch(&directory, NonRecursive)?;
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
 
-    // Don't want to drop it. Also, only done once, so it's fine.
-    Box::leak(Box::new(watcher));
-
-    Ok(())
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
 }
 
 fn resolve_config_path(cli_path: Option<PathBuf>) -> Result<PathBuf> {

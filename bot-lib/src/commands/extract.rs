@@ -1,38 +1,59 @@
 use std::{
-    fs,
-    io::Write,
+    fmt::Write as _,
     path::{Path, PathBuf},
     pin::pin,
-    sync::{Arc, atomic::AtomicUsize},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
-use bot_traits::ForwardRefToTracing;
 use color_eyre::eyre::{Result, bail};
 use futures::StreamExt;
 use poise::serenity_prelude::{ChannelId, Context, CreateMessage, MessageSnapshot};
-use tokio::task::JoinSet;
+use tokio::{
+    fs,
+    io::{AsyncWriteExt, BufWriter},
+    sync::Semaphore,
+    task::JoinSet,
+};
 
 use crate::{
     commands::{get_all_class_general_channels, is_stefan},
     data::PoiseContext,
+    utils::ForwardRefToTracing,
 };
+
+const MAX_CONCURRENT_CHANNEL_BACKUPS: usize = 3;
+const MAX_CONCURRENT_ATTACHMENT_DOWNLOADS: usize = 8;
 
 #[poise::command(slash_command, ephemeral = true, guild_only, check = is_stefan)]
 pub async fn extract_all_class_channels(ctx: PoiseContext<'_>) -> Result<()> {
     ctx.defer_ephemeral().await?;
-    let channels = get_all_class_general_channels(&ctx).unwrap_or_default();
+    let config = ctx.data().config();
+    let channels = get_all_class_general_channels(&ctx, &config).unwrap_or_default();
+    let channels_len = channels.len();
+    let completed_count = Arc::new(AtomicUsize::new(0));
+    let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_CHANNEL_BACKUPS));
+    let http = ctx.data().http.clone();
+    let notify_channel = config.ids.anon_notify_channel_id;
 
-    for channel in &channels {
+    for channel in channels {
         let ctx = ctx.serenity_context().clone();
-
-        let completed_count = AtomicUsize::new(0);
+        let completed_count = Arc::clone(&completed_count);
+        let semaphore = Arc::clone(&semaphore);
+        let http = http.clone();
         let channel_id = channel.id;
-        let channels_len = channels.len();
 
         tokio::spawn(async move {
-            read_chat(ctx, channel_id).await.ok();
-            let count = completed_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            tracing::info!("Completed {}/{} channels", count, channels_len);
+            let Ok(_permit) = semaphore.acquire_owned().await else {
+                return;
+            };
+            read_chat(ctx, http, notify_channel, channel_id)
+                .await
+                .trace_err_ok();
+            let count = completed_count.fetch_add(1, Ordering::Relaxed) + 1;
+            tracing::info!("Completed {count}/{channels_len} channels");
         });
     }
 
@@ -44,20 +65,29 @@ pub async fn extract_all_class_channels(ctx: PoiseContext<'_>) -> Result<()> {
 #[poise::command(slash_command, ephemeral = true, guild_only, check = is_stefan)]
 pub async fn extract_current_channel(ctx: PoiseContext<'_>) -> Result<()> {
     let channel_id = ctx.channel_id();
+    let http = ctx.data().http.clone();
+    let notify_channel = ctx.data().config().ids.anon_notify_channel_id;
 
     ctx.reply("Process started!").await?;
 
     let ctx = ctx.serenity_context().clone();
     tokio::spawn(async move {
-        read_chat(ctx, channel_id).await.ok();
+        read_chat(ctx, http, notify_channel, channel_id)
+            .await
+            .trace_err_ok();
     });
 
     Ok(())
 }
 
-async fn read_chat(ctx: Context, channel_id: ChannelId) -> Result<()> {
+async fn read_chat(
+    ctx: Context,
+    http: reqwest::Client,
+    notify_channel: ChannelId,
+    channel_id: ChannelId,
+) -> Result<()> {
     let directory_name = channel_id.name(&ctx).await?;
-    backup_channel(&ctx, channel_id, &directory_name).await?;
+    backup_channel(&ctx, &http, notify_channel, channel_id, &directory_name).await?;
     Ok(())
 }
 
@@ -72,28 +102,23 @@ pub(crate) struct ChannelBackup {
 /// downloads all attachments next to it. Only returns once every download has finished.
 pub(crate) async fn backup_channel(
     ctx: &Context,
+    http: &reqwest::Client,
+    notify_channel: ChannelId,
     channel_id: ChannelId,
     directory_name: &str,
 ) -> Result<ChannelBackup> {
     let start = std::time::Instant::now();
 
-    let base_directory = Path::new("extracts");
-    if !base_directory.exists() {
-        fs::create_dir(base_directory)?;
-    }
+    let directory = Arc::new(Path::new("extracts").join(directory_name));
+    fs::create_dir_all(directory.as_ref()).await?;
 
-    let directory = Arc::new(base_directory.join(directory_name));
-    if !directory.exists() {
-        fs::create_dir(directory.as_ref())?;
-    }
-
-    let message_output_file = fs::File::create(directory.join("messages.txt"))?;
-    let mut message_output_file = std::io::BufWriter::new(message_output_file);
-
-    let reqwest = reqwest::Client::new();
+    let message_output_file = fs::File::create(directory.join("messages.txt")).await?;
+    let mut message_output_file = BufWriter::new(message_output_file);
 
     let mut messages = pin!(channel_id.messages_iter(ctx));
 
+    let download_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_ATTACHMENT_DOWNLOADS));
+    let mut line_buffer = String::new();
     let mut attachments = String::new();
     let mut downloads = JoinSet::new();
     let mut message_count = 0;
@@ -107,6 +132,7 @@ pub(crate) async fn backup_channel(
         message_count += 1;
         let mut attachment_count = 0;
         attachments.clear();
+        line_buffer.clear();
 
         for attachment in message.attachments.into_iter().chain(
             message
@@ -115,7 +141,6 @@ pub(crate) async fn backup_channel(
                 .flat_map(|m| m.attachments.clone()),
         ) {
             attachment_count += 1;
-            use std::fmt::Write;
             let filename = format!(
                 "{}.{}.{}",
                 attachment_count, message.id, attachment.filename
@@ -124,38 +149,47 @@ pub(crate) async fn backup_channel(
 
             let directory = Arc::clone(&directory);
             let url = attachment.url.clone();
-            let reqwest = reqwest.clone();
-            downloads.spawn(async move { download_file(reqwest, url, filename, &directory).await });
+            let http = http.clone();
+            let semaphore = Arc::clone(&download_semaphore);
+            downloads.spawn(async move {
+                let Ok(_permit) = semaphore.acquire_owned().await else {
+                    bail!("download semaphore closed");
+                };
+                download_file(http, url, filename, &directory).await
+            });
         }
 
         write!(
-            message_output_file,
+            line_buffer,
             "{:<25} ({})",
             message.author.name, message.timestamp
         )?;
 
         if !message.content.is_empty() {
-            write!(message_output_file, "\n{}", message.content)?;
+            write!(line_buffer, "\n{}", message.content)?;
         }
 
         for MessageSnapshot { content, .. } in &message.message_snapshots {
             if !content.is_empty() {
-                write!(message_output_file, "\nforwarded message -> {}", content)?;
+                write!(line_buffer, "\nforwarded message -> {}", content)?;
             }
         }
 
         if !message.reactions.is_empty() {
-            write!(message_output_file, "\nReactions:")?;
+            write!(line_buffer, "\nReactions:")?;
         }
         for reaction in &message.reactions {
             write!(
-                message_output_file,
+                line_buffer,
                 " ({} - {})",
                 reaction.reaction_type, reaction.count
             )?;
         }
 
-        writeln!(message_output_file, "{attachments}\n")?;
+        writeln!(line_buffer, "{attachments}\n")?;
+        message_output_file
+            .write_all(line_buffer.as_bytes())
+            .await?;
     }
 
     let attachment_count = downloads.len();
@@ -170,14 +204,11 @@ pub(crate) async fn backup_channel(
         }
     }
 
-    writeln!(
-        message_output_file,
-        "Elapsed time: {:?} seconds",
-        start.elapsed()
-    )?;
-    message_output_file.flush()?;
+    let footer = format!("Elapsed time: {:?} seconds\n", start.elapsed());
+    message_output_file.write_all(footer.as_bytes()).await?;
+    message_output_file.flush().await?;
 
-    ChannelId::new(1274560000102236282)
+    notify_channel
         .send_message(
             ctx,
             CreateMessage::new().content(format!("Done archiving {directory_name}")),
@@ -193,25 +224,25 @@ pub(crate) async fn backup_channel(
 }
 
 async fn download_file(
-    reqwest: reqwest::Client,
+    http: reqwest::Client,
     url: String,
     filename: String,
     directory: &Path,
 ) -> Result<()> {
     let output_file = directory.join(filename);
-    if output_file.exists() {
+    if fs::try_exists(&output_file).await.unwrap_or(false) {
         return Ok(());
     }
 
     tracing::info!("Downloading attachment {:?}", url);
 
-    let response = reqwest.get(&url).send().await?;
+    let response = http.get(&url).send().await?;
     if !response.status().is_success() {
         bail!("Failed to get attachment {url:?}: {}", response.status());
     }
     let bytes = response.bytes().await?;
 
-    fs::File::create(output_file)?.write_all(&bytes)?;
+    fs::write(output_file, &bytes).await?;
 
     Ok(())
 }

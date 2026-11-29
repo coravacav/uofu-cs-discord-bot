@@ -6,6 +6,7 @@ mod cice;
 mod class_commands;
 mod clip_that;
 mod course_catalog;
+mod debug;
 mod extract;
 mod feedback;
 mod help;
@@ -28,6 +29,7 @@ pub use cice::*;
 pub use class_commands::*;
 pub use clip_that::*;
 pub use course_catalog::*;
+pub use debug::*;
 pub use extract::*;
 pub use feedback::*;
 pub use help::*;
@@ -42,9 +44,9 @@ pub use timeout::*;
 pub use track_flight::*;
 pub use yeet::*;
 
-use crate::data::PoiseContext;
-use color_eyre::eyre::{Context, ContextCompat, OptionExt, Result};
-use poise::serenity_prelude::{CreateMessage, EditMember, Member, Mentionable};
+use crate::{data::PoiseContext, utils::TimeoutExt};
+use color_eyre::eyre::{ContextCompat, OptionExt, Result};
+use poise::serenity_prelude::{CreateMessage, Member, Mentionable};
 use std::time::Duration;
 
 pub async fn get_member(ctx: PoiseContext<'_>) -> Result<Member> {
@@ -58,27 +60,21 @@ pub async fn is_stefan(ctx: PoiseContext<'_>) -> Result<bool> {
     let author = ctx.author();
     let channel_id = ctx.channel_id();
     let guild_id = ctx.guild_id().wrap_err("No guild ID?")?;
+    let owner_id = ctx.data().config().ids.owner_user_id;
 
-    if author.id == 216767618923757568 {
+    if author.id == owner_id {
         return Ok(true);
     }
 
-    let timeout_end = jiff::Timestamp::now() + Duration::from_secs(300);
-
     if guild_id
-        .edit_member(
-            ctx,
-            author.id,
-            EditMember::new().disable_communication_until(timeout_end.to_string()),
-        )
+        .timeout(ctx, &author.id, Duration::from_secs(300))
         .await
-        .wrap_err("Failed to edit member")
         .is_err()
     {
         ctx.say("You're a mod why are you trying this? How dare you. You should know better.")
             .await?;
         return Ok(false);
-    };
+    }
 
     channel_id
         .send_message(

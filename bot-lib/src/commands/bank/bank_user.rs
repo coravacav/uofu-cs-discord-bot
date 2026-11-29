@@ -1,5 +1,9 @@
 use super::build_history_message;
-use crate::{SayThenDelete, data::PoiseContext, economy::Bank};
+use crate::{
+    data::PoiseContext,
+    economy::{Bank, GambleOutcome},
+    utils::SayThenDelete,
+};
 use color_eyre::eyre::Result;
 use parking_lot::Mutex;
 use poise::{
@@ -10,11 +14,62 @@ use poise::{
     },
 };
 use rand::RngExt;
-use std::{
-    collections::HashMap,
-    sync::LazyLock,
-    time::{Duration, Instant},
-};
+use rustc_hash::FxHashMap;
+use std::time::{Duration, Instant};
+
+const PER_USER_INCOME_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_TRACKED_INCOME_USERS: usize = 2_048;
+
+struct IncomeUserState {
+    last_claim: Instant,
+    bonus: i64,
+}
+
+#[derive(Default)]
+pub struct BankIncomeState {
+    users: Mutex<FxHashMap<UserId, IncomeUserState>>,
+}
+
+impl BankIncomeState {
+    /// Checks income cooldown and returns the bonus amount if the claim is allowed.
+    ///
+    /// Preserves original behavior: attempting to claim while on cooldown resets the timer.
+    fn try_claim(&self, user_id: UserId) -> Option<i64> {
+        let now = Instant::now();
+        let mut users = self.users.lock();
+        if users.len() >= MAX_TRACKED_INCOME_USERS {
+            users.retain(|_, state| state.last_claim.elapsed() < Duration::from_secs(60 * 60 * 24));
+        }
+
+        match users.get_mut(&user_id) {
+            Some(state) => {
+                let prev = state.last_claim;
+                state.last_claim = now;
+                if prev.elapsed() < PER_USER_INCOME_TIMEOUT {
+                    return None;
+                }
+                state.bonus += 1;
+                Some(state.bonus)
+            }
+            None => {
+                users.insert(
+                    user_id,
+                    IncomeUserState {
+                        last_claim: now,
+                        bonus: 0,
+                    },
+                );
+                Some(0)
+            }
+        }
+    }
+
+    fn reset_bonus(&self, user_id: UserId) {
+        if let Some(state) = self.users.lock().get_mut(&user_id) {
+            state.bonus = 0;
+        }
+    }
+}
 
 #[poise::command(
     slash_command,
@@ -29,30 +84,11 @@ pub async fn bank(_ctx: PoiseContext<'_>) -> Result<()> {
 pub async fn balance(ctx: PoiseContext<'_>) -> Result<()> {
     ctx.say_then_delete(format!(
         "Your balance is {}",
-        Bank::get(ctx.author().id).await?.balance
+        Bank::get(&ctx.data().db, ctx.author().id).await?.balance
     ))
     .await?;
 
     Ok(())
-}
-
-const PER_USER_INCOME_TIMEOUT_SECONDS: u64 = 60;
-
-static INSTANT_BY_USER_ID: LazyLock<Mutex<HashMap<UserId, Instant>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-static BONUS_BY_USER_ID: LazyLock<Mutex<HashMap<UserId, i64>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
-pub fn reset_user_bonus(user_id: UserId) {
-    BONUS_BY_USER_ID.lock().remove(&user_id);
-}
-
-pub fn get_user_bonus(user_id: UserId) -> i64 {
-    *BONUS_BY_USER_ID
-        .lock()
-        .entry(user_id)
-        .and_modify(|bonus| *bonus += 1)
-        .or_insert(0)
 }
 
 /// Get some income (5 coins, once per minute, bonus if you repeat without gambling)
@@ -60,19 +96,19 @@ pub fn get_user_bonus(user_id: UserId) -> i64 {
 pub async fn income(ctx: PoiseContext<'_>) -> Result<()> {
     let user_id = ctx.author().id;
 
-    let old_time = INSTANT_BY_USER_ID.lock().insert(user_id, Instant::now());
-
-    if let Some(last_time) = old_time
-        && last_time.elapsed() < Duration::from_secs(PER_USER_INCOME_TIMEOUT_SECONDS)
-    {
+    let Some(bonus_amount) = ctx.data().bank_income.try_claim(user_id) else {
         ctx.say_then_delete("Federal law requires you calm down")
             .await?;
         return Ok(());
-    }
+    };
 
-    let bonus_amount = get_user_bonus(user_id);
-
-    Bank::change(user_id, 5 + bonus_amount, String::from("Income")).await?;
+    let account = Bank::change(
+        &ctx.data().db,
+        user_id,
+        5 + bonus_amount,
+        String::from("Income"),
+    )
+    .await?;
 
     ctx.say_then_delete(format!(
         "Paycheck deposited{}! Your new balance is {}",
@@ -81,7 +117,7 @@ pub async fn income(ctx: PoiseContext<'_>) -> Result<()> {
         } else {
             String::new()
         },
-        Bank::get(user_id).await?.balance
+        account.balance
     ))
     .await?;
 
@@ -97,7 +133,7 @@ pub async fn gamble(
 ) -> Result<()> {
     let user_id = ctx.author().id;
 
-    reset_user_bonus(user_id);
+    ctx.data().bank_income.reset_bonus(user_id);
 
     if amount <= 0 {
         ctx.say_then_delete("Trying to gamble negative money? No.")
@@ -111,31 +147,33 @@ pub async fn gamble(
         return Ok(());
     }
 
-    let balance = Bank::get(user_id).await?.balance;
-    if balance < amount {
-        ctx.say_then_delete(format!("You don't have enough money! You have ${balance}"))
-            .await?;
-        return Ok(());
-    }
-
     let winnings = (amount as f64 / odds_of_success).round() as i64 - 1 - amount;
-    let success = rand::rng().random_bool(odds_of_success);
+    let won = rand::rng().random_bool(odds_of_success);
 
-    let change = if success { winnings } else { -amount };
-
-    let account = Bank::change(
+    let outcome = Bank::settle_gamble(
+        &ctx.data().db,
         user_id,
-        change,
+        amount,
+        won,
+        winnings,
         format!("Gamble for {amount} at odds {odds_of_success}"),
     )
     .await?;
 
-    ctx.say_then_delete(format!(
-        "You {}! Your new balance is {}",
-        if success { "won" } else { "lost" },
-        account.balance
-    ))
-    .await?;
+    match outcome {
+        GambleOutcome::InsufficientFunds { balance } => {
+            ctx.say_then_delete(format!("You don't have enough money! You have ${balance}"))
+                .await?;
+        }
+        GambleOutcome::Settled { won, balance } => {
+            ctx.say_then_delete(format!(
+                "You {}! Your new balance is {}",
+                if won { "won" } else { "lost" },
+                balance
+            ))
+            .await?;
+        }
+    }
 
     Ok(())
 }
@@ -145,7 +183,7 @@ pub async fn gamble(
 pub async fn history(ctx: PoiseContext<'_>) -> Result<()> {
     let author = ctx.author().id;
 
-    let Some(history) = Bank::get_history(author).await? else {
+    let Some(history) = Bank::get_history(&ctx.data().db, author).await? else {
         ctx.say_then_delete("No history found for that user")
             .await?;
         return Ok(());

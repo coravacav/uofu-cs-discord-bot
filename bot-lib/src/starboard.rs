@@ -1,25 +1,38 @@
-use crate::{
-    commands::is_stefan,
-    data::{PoiseContext, with_db},
-    utils::SendReplyEphemeral,
-};
+use crate::db::Database;
 use color_eyre::eyre::Result;
+use parking_lot::Mutex;
 use poise::serenity_prelude::{
     ChannelId, Context, CreateAllowedMentions, CreateAttachment, CreateMessage, Mentionable,
     Message, MessageId, MessageReference, MessageReferenceKind, Reaction, ReactionType,
 };
+use rustc_hash::FxHashMap;
 use serde::Deserialize;
-use tokio::sync::Mutex;
+use std::sync::Arc;
+
+/// Serializes multi-message starboard posts per destination channel, independent of config reloads.
+#[derive(Default)]
+pub struct StarboardLocks {
+    by_channel: Mutex<FxHashMap<ChannelId, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+impl StarboardLocks {
+    pub fn lock_for(&self, channel_id: ChannelId) -> Arc<tokio::sync::Mutex<()>> {
+        Arc::clone(
+            self.by_channel
+                .lock()
+                .entry(channel_id)
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    }
+}
 
 #[derive(Deserialize)]
 pub struct Starboard {
     pub reaction_count: u64,
     /// Currently only supports unicode emojis.
     pub banned_reactions: Option<Vec<String>>,
-    pub channel_id: u64,
-    pub ignored_channel_ids: Option<Vec<u64>>,
-    #[serde(skip)]
-    sequential_message_lock: Mutex<()>,
+    pub channel_id: ChannelId,
+    pub ignored_channel_ids: Option<Vec<ChannelId>>,
 }
 
 impl Starboard {
@@ -28,7 +41,7 @@ impl Starboard {
     pub fn does_starboard_apply(&self, message: &Message, reaction: &Reaction) -> bool {
         self.enough_reactions(message, reaction)
             && self.is_allowed_reaction(reaction)
-            && self.is_channel_allowed(message.channel_id.into())
+            && self.is_channel_allowed(message.channel_id)
     }
 
     fn enough_reactions(&self, message: &Message, reaction: &Reaction) -> bool {
@@ -57,22 +70,25 @@ impl Starboard {
             })
     }
 
-    /// Claims a message for the starboard. Fails if it was already claimed.
-    pub async fn insert_recent_message(message_id: MessageId) -> Result<()> {
+    /// Atomically claims a message for the starboard.
+    ///
+    /// Returns `Ok(true)` if this call claimed the message, or `Ok(false)` if it was already claimed.
+    pub async fn claim_recent_message(db: &Database, message_id: MessageId) -> Result<bool> {
         let message_id = u64::from(message_id);
-        with_db(move |conn| {
-            conn.execute(
-                "INSERT INTO starboard_recent_message (message_id) VALUES (?1)",
+        db.with(move |conn| {
+            let inserted = conn.execute(
+                "INSERT OR IGNORE INTO starboard_recent_message (message_id) VALUES (?1)",
                 [message_id],
             )?;
-            Ok(())
+            Ok(inserted == 1)
         })
         .await
     }
 
-    pub async fn has_recent_message(message_id: MessageId) -> Result<bool> {
+    #[cfg(test)]
+    pub async fn has_recent_message(db: &Database, message_id: MessageId) -> Result<bool> {
         let message_id = u64::from(message_id);
-        with_db(move |conn| {
+        db.with(move |conn| {
             Ok(conn.query_row(
                 "SELECT EXISTS (SELECT 1 FROM starboard_recent_message WHERE message_id = ?1)",
                 [message_id],
@@ -82,28 +98,25 @@ impl Starboard {
         .await
     }
 
-    pub async fn ignore_message_permanently(message_id: MessageId) -> Result<()> {
-        Self::insert_recent_message(message_id).await
-    }
-
-    fn is_channel_allowed(&self, channel_id: u64) -> bool {
-        if let Some(ignored_channel_ids) = self.ignored_channel_ids.as_ref() {
-            !ignored_channel_ids.contains(&channel_id)
-        } else {
-            true
-        }
+    fn is_channel_allowed(&self, channel_id: ChannelId) -> bool {
+        self.ignored_channel_ids
+            .as_ref()
+            .is_none_or(|ignored| !ignored.contains(&channel_id))
     }
 
     pub(crate) async fn reply(
         &self,
         ctx: &Context,
+        locks: &StarboardLocks,
         message: &Message,
         reaction: &ReactionType,
     ) -> Result<()> {
-        // Ensure that these two messages are back to back
-        let _lock = self.sequential_message_lock.lock().await;
+        // Ensure that these messages are posted back to back in the starboard channel.
+        let channel_lock = locks.lock_for(self.channel_id);
+        let _lock = channel_lock.lock().await;
 
-        let _ = ChannelId::new(self.channel_id)
+        let _ = self
+            .channel_id
             .send_message(
                 ctx,
                 CreateMessage::new()
@@ -121,7 +134,7 @@ impl Starboard {
             )
             .await;
 
-        ChannelId::new(self.channel_id)
+        self.channel_id
             .send_message(
                 ctx,
                 CreateMessage::new().reference_message(
@@ -153,96 +166,43 @@ impl Starboard {
         };
 
         if send_emoji_message {
-            ChannelId::new(self.channel_id)
-                .send_message(ctx, emoji_message)
-                .await?;
+            self.channel_id.send_message(ctx, emoji_message).await?;
         }
 
         Ok(())
     }
 }
 
-#[poise::command(
-    prefix_command,
-    check = is_stefan
-)]
-pub async fn debug_force_starboard(ctx: PoiseContext<'_>, message: Message) -> Result<()> {
-    let emoji = ReactionType::Unicode("🧪".into());
-    let config = ctx.data().config.read().await;
-    for starboard in &config.starboards {
-        starboard
-            .reply(ctx.serenity_context(), &message, &emoji)
-            .await?;
-    }
-
-    Ok(())
-}
-
-#[poise::command(
-    prefix_command,
-    check = is_stefan
-)]
-pub async fn debug_sql(ctx: PoiseContext<'_>, query: Vec<String>) -> Result<()> {
-    let sql = query.join(" ");
-    let reply = with_db(move |conn| {
-        let mut statement = conn.prepare(&sql)?;
-        let column_count = statement.column_count();
-        if column_count == 0 {
-            return Ok(format!("{} rows changed", statement.execute([])?));
-        }
-
-        let columns = statement.column_names().collect::<Vec<_>>().join(" | ");
-        let rows = statement
-            .query_map([], |row| {
-                (0..column_count)
-                    .map(|i| row.get::<_, rusqlite::types::Value>(i))
-                    .collect::<rusqlite::Result<Vec<_>>>()
-            })?
-            .map(|row| Ok(format!("{:?}", row?)))
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-
-        Ok(format!("{columns}\n{}", rows.join("\n")))
-    })
-    .await?;
-
-    // Discord rejects messages over 2000 characters.
-    let reply: String = reply.chars().take(1990).collect();
-    ctx.reply_ephemeral(format!("```\n{reply}\n```")).await?;
-
-    Ok(())
-}
-
 #[cfg(test)]
-#[tokio::test]
-async fn test_db_setup() {
+mod tests {
+    use super::Starboard;
+    use crate::db::Database;
     use poise::serenity_prelude::MessageId;
 
-    use crate::{data::setup_db, starboard::Starboard};
+    #[tokio::test]
+    async fn claim_recent_message_is_atomic_and_idempotent() {
+        let db = Database::open_in_memory().unwrap();
 
-    setup_db();
-
-    Starboard::insert_recent_message(MessageId::from(1))
-        .await
-        .unwrap();
-
-    assert!(
-        Starboard::insert_recent_message(MessageId::from(1))
-            .await
-            .is_err(),
-        "a duplicate marker must surface its statement error"
-    );
-
-    assert!(
-        Starboard::has_recent_message(MessageId::from(1))
-            .await
-            .unwrap()
-    );
-
-    assert!(
-        !Starboard::has_recent_message(MessageId::from(2))
-            .await
-            .unwrap()
-    );
-
-    crate::economy::tests::assert_economy_is_persisted_and_ranked().await;
+        assert!(
+            Starboard::claim_recent_message(&db, MessageId::from(1))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !Starboard::claim_recent_message(&db, MessageId::from(1))
+                .await
+                .unwrap(),
+            "a duplicate claim must return false without erroring"
+        );
+        assert!(
+            Starboard::has_recent_message(&db, MessageId::from(1))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !Starboard::has_recent_message(&db, MessageId::from(2))
+                .await
+                .unwrap()
+        );
+    }
 }
