@@ -17,6 +17,9 @@ use std::{
 const CHECK_INTERVAL: Duration = Duration::from_secs(30);
 /// Three missed checks in a row.
 const MAX_HEARTBEAT_AGE: Duration = Duration::from_secs(90);
+/// Escalate to `tracing::error!` once consecutive misses match [`MAX_HEARTBEAT_AGE`],
+/// so brief Discord gateway reconnects/restarts don't page as outages.
+const FAILURE_ALERT_THRESHOLD: u32 = 3;
 const DB_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn heartbeat_path() -> PathBuf {
@@ -107,56 +110,180 @@ pub(crate) async fn check(shard_manager: &ShardManager, db: &Database) -> Report
     Report { shards, db }
 }
 
+#[derive(Default)]
+struct HealthTracker {
+    consecutive_failures: u32,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum HealthTransition {
+    Healthy,
+    Recovered { missed_checks: u32 },
+    TransientFailure { consecutive_failures: u32 },
+    Unhealthy { consecutive_failures: u32 },
+    StillUnhealthy,
+}
+
+impl HealthTracker {
+    fn record(&mut self, is_healthy: bool) -> HealthTransition {
+        if is_healthy {
+            let missed_checks = std::mem::replace(&mut self.consecutive_failures, 0);
+            if missed_checks > 0 {
+                HealthTransition::Recovered { missed_checks }
+            } else {
+                HealthTransition::Healthy
+            }
+        } else {
+            self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+            if self.consecutive_failures < FAILURE_ALERT_THRESHOLD {
+                HealthTransition::TransientFailure {
+                    consecutive_failures: self.consecutive_failures,
+                }
+            } else if self.consecutive_failures == FAILURE_ALERT_THRESHOLD {
+                HealthTransition::Unhealthy {
+                    consecutive_failures: self.consecutive_failures,
+                }
+            } else {
+                HealthTransition::StillUnhealthy
+            }
+        }
+    }
+}
+
 /// Checks health every [`CHECK_INTERVAL`] and writes the heartbeat while healthy.
-pub async fn run_heartbeat(shard_manager: Arc<ShardManager>, db: Database) {
+///
+/// Exits cleanly once `shutdown` becomes `true` so graceful shard shutdown doesn't
+/// log a spurious `shards=[]` health check failure.
+pub async fn run_heartbeat(
+    shard_manager: Arc<ShardManager>,
+    db: Database,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) {
     let path = heartbeat_path();
-    let mut was_healthy = true;
+    let mut tracker = HealthTracker::default();
     let mut interval = tokio::time::interval(CHECK_INTERVAL);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
-        interval.tick().await;
-        let report = check(&shard_manager, &db).await;
-
-        if report.is_healthy() {
-            if let Err(error) = write_heartbeat_atomic(&path, unix_now()).await {
-                tracing::warn!(?error, path = %path.display(), "failed to write heartbeat");
-            }
-            if !was_healthy {
-                tracing::info!("health check recovered");
-            }
-        } else if was_healthy {
-            tracing::error!(shards = ?report.shards, db = ?report.db, "health check failing");
+        tokio::select! {
+            biased;
+            _ = shutdown.wait_for(|shutting_down| *shutting_down) => break,
+            _ = interval.tick() => {}
         }
 
-        was_healthy = report.is_healthy();
+        let report = check(&shard_manager, &db).await;
+        if *shutdown.borrow() {
+            break;
+        }
+
+        match tracker.record(report.is_healthy()) {
+            HealthTransition::Healthy => {
+                if let Err(error) = write_heartbeat_atomic(&path, unix_now()).await {
+                    tracing::warn!(?error, path = %path.display(), "failed to write heartbeat");
+                }
+            }
+            HealthTransition::Recovered { missed_checks } => {
+                if let Err(error) = write_heartbeat_atomic(&path, unix_now()).await {
+                    tracing::warn!(?error, path = %path.display(), "failed to write heartbeat");
+                }
+                tracing::info!(missed_checks, "health check recovered");
+            }
+            HealthTransition::TransientFailure {
+                consecutive_failures,
+            } => {
+                tracing::warn!(
+                    shards = ?report.shards,
+                    db = ?report.db,
+                    consecutive_failures,
+                    "health check missed"
+                );
+            }
+            HealthTransition::Unhealthy {
+                consecutive_failures,
+            } => {
+                tracing::error!(
+                    shards = ?report.shards,
+                    db = ?report.db,
+                    consecutive_failures,
+                    "health check failing"
+                );
+            }
+            HealthTransition::StillUnhealthy => {}
+        }
     }
 }
 
 #[cfg(test)]
-#[tokio::test]
-async fn heartbeat_age_is_checked_and_written_atomically() {
-    let path =
-        std::env::temp_dir().join(format!("kingfisher-heartbeat-test-{}", std::process::id()));
+mod tests {
+    use super::*;
 
-    let _ = std::fs::remove_file(&path);
-    assert!(
-        check_heartbeat_at(&path).is_err(),
-        "a missing heartbeat is unhealthy"
-    );
+    #[tokio::test]
+    async fn heartbeat_age_is_checked_and_written_atomically() {
+        let path =
+            std::env::temp_dir().join(format!("kingfisher-heartbeat-test-{}", std::process::id()));
 
-    write_heartbeat_atomic(&path, unix_now() - 5).await.unwrap();
-    assert_eq!(check_heartbeat_at(&path).unwrap().as_secs(), 5);
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            check_heartbeat_at(&path).is_err(),
+            "a missing heartbeat is unhealthy"
+        );
 
-    write_heartbeat_atomic(&path, unix_now() - 91)
-        .await
-        .unwrap();
-    assert!(
-        check_heartbeat_at(&path).is_err(),
-        "a stale heartbeat is unhealthy"
-    );
+        write_heartbeat_atomic(&path, unix_now() - 5).await.unwrap();
+        assert_eq!(check_heartbeat_at(&path).unwrap().as_secs(), 5);
 
-    std::fs::write(&path, "garbage").unwrap();
-    assert!(check_heartbeat_at(&path).is_err());
+        write_heartbeat_atomic(&path, unix_now() - 91)
+            .await
+            .unwrap();
+        assert!(
+            check_heartbeat_at(&path).is_err(),
+            "a stale heartbeat is unhealthy"
+        );
 
-    std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, "garbage").unwrap();
+        assert!(check_heartbeat_at(&path).is_err());
+
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn health_tracker_absorbs_transient_misses_and_escalates_on_threshold() {
+        let mut tracker = HealthTracker::default();
+
+        assert_eq!(tracker.record(true), HealthTransition::Healthy);
+        assert_eq!(
+            tracker.record(false),
+            HealthTransition::TransientFailure {
+                consecutive_failures: 1
+            }
+        );
+        assert_eq!(
+            tracker.record(true),
+            HealthTransition::Recovered { missed_checks: 1 }
+        );
+
+        assert_eq!(
+            tracker.record(false),
+            HealthTransition::TransientFailure {
+                consecutive_failures: 1
+            }
+        );
+        assert_eq!(
+            tracker.record(false),
+            HealthTransition::TransientFailure {
+                consecutive_failures: 2
+            }
+        );
+        assert_eq!(
+            tracker.record(false),
+            HealthTransition::Unhealthy {
+                consecutive_failures: 3
+            }
+        );
+        assert_eq!(tracker.record(false), HealthTransition::StillUnhealthy);
+        assert_eq!(
+            tracker.record(true),
+            HealthTransition::Recovered { missed_checks: 4 }
+        );
+        assert_eq!(tracker.record(true), HealthTransition::Healthy);
+    }
 }

@@ -4,7 +4,7 @@ use crate::{
     economy::YeetLeaderboard,
     utils::{ForwardRefToTracing, GetRelativeTimestamp, MentionableExt, TimeoutExt},
 };
-use color_eyre::eyre::{OptionExt, Result, bail};
+use color_eyre::eyre::{OptionExt, Result, WrapErr, bail};
 use itertools::Itertools;
 use parking_lot::Mutex;
 use poise::serenity_prelude::{
@@ -229,6 +229,10 @@ pub async fn can_yeet(ctx: PoiseContext<'_>, victim: &User, guild_id: GuildId) -
 /// Yeet a user if you get 6 yay votes, get yeeted yourself if they vote nay
 #[poise::command(slash_command, rename = "yeet", ephemeral = true, guild_only)]
 pub async fn yeet(ctx: PoiseContext<'_>, victim: User) -> Result<()> {
+    // Acknowledge before the role lookup, message send, and reaction API calls
+    // so Discord's 3-second interaction deadline cannot expire before `ctx.say`.
+    ctx.defer_ephemeral().await?;
+
     let yeeter = ctx.author();
     let guild_id = ctx.guild().ok_or_eyre("Couldn't get guild")?.id;
     let channel_id = ctx.channel_id();
@@ -247,9 +251,13 @@ pub async fn yeet(ctx: PoiseContext<'_>, victim: User) -> Result<()> {
         is_yeet_amongus_easter_egg,
     )?;
 
-    let Ok(msg) = channel_id.send_message(ctx, msg).await else {
-        ctx.say("Couldn't send message announcing yeeting").await?;
-        bail!("Couldn't send message announcing yeeting");
+    let msg = match channel_id.send_message(ctx, msg).await {
+        Ok(msg) => msg,
+        Err(error) => {
+            ctx.data().yeet.recharge_opportunity();
+            ctx.say("Couldn't send message announcing yeeting").await?;
+            return Err(error).wrap_err("Couldn't send message announcing yeeting");
+        }
     };
 
     ctx.data().yeet.active_votes.lock().insert(

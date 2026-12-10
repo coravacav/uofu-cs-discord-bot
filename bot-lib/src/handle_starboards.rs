@@ -23,12 +23,16 @@ pub async fn handle_starboards(
         return Ok(());
     };
 
+    let message_link = message
+        .id
+        .link(message.channel_id, reaction.guild_id.or(message.guild_id));
+
     let claimed = match Starboard::claim_recent_message(&data.db, message.id).await {
         Ok(claimed) => claimed,
         Err(error) => {
             tracing::error!(
                 ?error,
-                message_link = %message.link(),
+                %message_link,
                 "Failed to claim a message for the starboard"
             );
             return Ok(());
@@ -40,12 +44,18 @@ pub async fn handle_starboards(
     }
 
     if let Err(error) = starboard
-        .reply(ctx, &data.starboard_locks, message, &reaction.emoji)
+        .reply(
+            ctx,
+            &data.starboard_locks,
+            message,
+            reaction.guild_id,
+            &reaction.emoji,
+        )
         .await
     {
         tracing::error!(
             ?error,
-            message_link = %message.link(),
+            %message_link,
             starboard_channel_id = %starboard.channel_id,
             "Failed to send a claimed message to the starboard"
         );

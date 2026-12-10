@@ -92,6 +92,7 @@ async fn main() -> Result<()> {
     let db = Database::open_default().wrap_err("Failed to open SQLite database")?;
     let state = Arc::new(RawAppState::new(config, config_path, db)?);
 
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let setup_state = Arc::clone(&state);
     let framework = poise::Framework::builder()
         .options(poise::FrameworkOptions {
@@ -188,7 +189,11 @@ async fn main() -> Result<()> {
                 bot_lib::update_course_list(Arc::clone(&state));
 
                 tokio::spawn(update_interval(Arc::clone(&state)));
-                tokio::spawn(health::run_heartbeat(shard_manager, state.db.clone()));
+                tokio::spawn(health::run_heartbeat(
+                    shard_manager,
+                    state.db.clone(),
+                    shutdown_rx,
+                ));
                 tokio::spawn(error_notification_worker.run(http, Arc::clone(&state)));
 
                 Ok(state)
@@ -217,6 +222,7 @@ async fn main() -> Result<()> {
     tokio::spawn(async move {
         wait_for_shutdown_signal().await;
         tracing::info!("Shutdown signal received, closing gateway shards...");
+        let _ = shutdown_tx.send(true);
         shard_manager.shutdown_all().await;
     });
 

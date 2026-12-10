@@ -17,6 +17,7 @@ pub async fn debug_force_starboard(ctx: PoiseContext<'_>, message: Message) -> R
                 ctx.serenity_context(),
                 &ctx.data().starboard_locks,
                 &message,
+                ctx.guild_id(),
                 &emoji,
             )
             .await?;

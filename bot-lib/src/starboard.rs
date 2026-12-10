@@ -2,12 +2,16 @@ use crate::db::Database;
 use color_eyre::eyre::Result;
 use parking_lot::Mutex;
 use poise::serenity_prelude::{
-    ChannelId, Context, CreateAllowedMentions, CreateAttachment, CreateMessage, Mentionable,
-    Message, MessageId, MessageReference, MessageReferenceKind, Reaction, ReactionType,
+    self as serenity, ChannelId, Context, CreateAllowedMentions, CreateAttachment, CreateEmbed,
+    CreateEmbedAuthor, CreateMessage, DiscordJsonError, GuildId, HttpError, Mentionable, Message,
+    MessageFlags, MessageId, MessageReference, MessageReferenceKind, MessageType, Reaction,
+    ReactionType,
 };
 use rustc_hash::FxHashMap;
 use serde::Deserialize;
 use std::sync::Arc;
+
+const MAX_EMBED_DESCRIPTION_CHARS: usize = 4_096;
 
 /// Serializes multi-message starboard posts per destination channel, independent of config reloads.
 #[derive(Default)]
@@ -109,13 +113,14 @@ impl Starboard {
         ctx: &Context,
         locks: &StarboardLocks,
         message: &Message,
+        guild_id: Option<GuildId>,
         reaction: &ReactionType,
     ) -> Result<()> {
         // Ensure that these messages are posted back to back in the starboard channel.
         let channel_lock = locks.lock_for(self.channel_id);
         let _lock = channel_lock.lock().await;
 
-        let _ = self
+        let header_message = self
             .channel_id
             .send_message(
                 ctx,
@@ -132,17 +137,48 @@ impl Starboard {
                     ))
                     .allowed_mentions(CreateAllowedMentions::new()),
             )
-            .await;
-
-        self.channel_id
-            .send_message(
-                ctx,
-                CreateMessage::new().reference_message(
-                    MessageReference::new(MessageReferenceKind::Forward, message.channel_id)
-                        .message_id(message.id),
-                ),
-            )
             .await?;
+
+        let body_result = if can_forward_message(message) {
+            match self
+                .channel_id
+                .send_message(
+                    ctx,
+                    CreateMessage::new().reference_message(
+                        MessageReference::new(MessageReferenceKind::Forward, message.channel_id)
+                            .message_id(message.id),
+                    ),
+                )
+                .await
+            {
+                Ok(_) => Ok(()),
+                Err(error) if is_unforwardable_message_error(&error) => {
+                    tracing::info!(
+                        kind = ?message.kind,
+                        flags = ?message.flags,
+                        has_poll = message.poll.is_some(),
+                        "Discord rejected forwarding message to starboard; posting fallback embed"
+                    );
+                    let jump_link = resolve_message_link(ctx, message, guild_id).await;
+                    self.channel_id
+                        .send_message(ctx, build_fallback_message(message, &jump_link))
+                        .await
+                        .map(|_| ())
+                }
+                Err(error) => Err(error),
+            }
+        } else {
+            let jump_link = resolve_message_link(ctx, message, guild_id).await;
+            self.channel_id
+                .send_message(ctx, build_fallback_message(message, &jump_link))
+                .await
+                .map(|_| ())
+        };
+
+        if let Err(error) = body_result {
+            let _ = header_message.delete(ctx).await;
+            return Err(error.into());
+        }
 
         let emoji_message = CreateMessage::new();
         let mut send_emoji_message = true;
@@ -173,11 +209,228 @@ impl Starboard {
     }
 }
 
+fn can_forward_message(message: &Message) -> bool {
+    let supported_kind = matches!(
+        message.kind,
+        MessageType::Regular
+            | MessageType::InlineReply
+            | MessageType::ChatInputCommand
+            | MessageType::ContextMenuCommand
+    );
+    let is_voice_message = message
+        .flags
+        .is_some_and(|flags| flags.contains(MessageFlags::IS_VOICE_MESSAGE));
+
+    supported_kind && message.poll.is_none() && !is_voice_message
+}
+
+fn is_unforwardable_message_error(error: &serenity::Error) -> bool {
+    let serenity::Error::Http(HttpError::UnsuccessfulRequest(response)) = error else {
+        return false;
+    };
+
+    is_unforwardable_discord_json_error(&response.error)
+}
+
+fn is_unforwardable_discord_json_error(error: &DiscordJsonError) -> bool {
+    error.code == 50035
+        && error.errors.iter().any(|field_error| {
+            field_error.path == "message_reference"
+                && field_error
+                    .message
+                    .to_ascii_lowercase()
+                    .contains("cannot forward")
+        })
+}
+
+async fn resolve_message_link(
+    ctx: &Context,
+    message: &Message,
+    guild_id: Option<GuildId>,
+) -> String {
+    let guild_id = match guild_id.or(message.guild_id) {
+        Some(guild_id) => Some(guild_id),
+        None => message
+            .channel_id
+            .to_channel(ctx)
+            .await
+            .ok()
+            .and_then(|channel| channel.guild())
+            .map(|channel| channel.guild_id),
+    };
+
+    message.id.link(message.channel_id, guild_id)
+}
+
+fn build_fallback_message(message: &Message, jump_link: &str) -> CreateMessage {
+    let mut embed = CreateEmbed::new()
+        .author(
+            CreateEmbedAuthor::new(message.author.display_name()).icon_url(message.author.face()),
+        )
+        .description(fallback_description(message, jump_link))
+        .timestamp(message.timestamp);
+
+    if let Some(image_attachment) = message.attachments.iter().find(|attachment| {
+        attachment
+            .content_type
+            .as_deref()
+            .is_some_and(|content_type| content_type.starts_with("image/"))
+    }) {
+        embed = embed.image(&image_attachment.url);
+    }
+
+    CreateMessage::new()
+        .embed(embed)
+        .allowed_mentions(CreateAllowedMentions::new())
+}
+
+fn fallback_description(message: &Message, jump_link: &str) -> String {
+    let mut sections = Vec::new();
+
+    if !message.content.is_empty() {
+        sections.push(message.content.clone());
+    }
+
+    if let Some(poll) = &message.poll {
+        let mut poll_text = match poll.question.text.as_deref() {
+            Some(question) => format!("**Poll:** {question}"),
+            None => "**Poll**".to_owned(),
+        };
+        for answer in &poll.answers {
+            if let Some(text) = answer.poll_media.text.as_deref() {
+                poll_text.push_str(&format!("\n- {text}"));
+            }
+        }
+        sections.push(poll_text);
+    } else if sections.is_empty()
+        && let Some(embed_summary) = summarize_embeds(message)
+    {
+        sections.push(embed_summary);
+    }
+
+    if message
+        .flags
+        .is_some_and(|flags| flags.contains(MessageFlags::IS_VOICE_MESSAGE))
+    {
+        sections.push("*Voice message*".to_owned());
+    }
+
+    let first_image_id = message
+        .attachments
+        .iter()
+        .find(|attachment| {
+            attachment
+                .content_type
+                .as_deref()
+                .is_some_and(|content_type| content_type.starts_with("image/"))
+        })
+        .map(|attachment| attachment.id);
+
+    let extra_attachments: Vec<_> = message
+        .attachments
+        .iter()
+        .filter(|attachment| Some(attachment.id) != first_image_id)
+        .map(|attachment| format!("[{}]({})", attachment.filename, attachment.url))
+        .collect();
+    if !extra_attachments.is_empty() {
+        sections.push(extra_attachments.join("\n"));
+    }
+
+    if sections.is_empty() && first_image_id.is_none() {
+        let fallback_label = match message.kind {
+            MessageType::PinsAdd => "*Pinned a message to this channel.*",
+            MessageType::MemberJoin => "*Joined the server.*",
+            MessageType::NitroBoost
+            | MessageType::NitroTier1
+            | MessageType::NitroTier2
+            | MessageType::NitroTier3 => "*Boosted the server.*",
+            MessageType::ThreadCreated => "*Started a thread.*",
+            _ => "*This message type cannot be forwarded by Discord.*",
+        };
+        sections.push(fallback_label.to_owned());
+    }
+
+    let footer = format!("[Jump to message]({jump_link})");
+    if sections.is_empty() {
+        return footer;
+    }
+
+    let separator = "\n\n";
+    let body = sections.join(separator);
+    let max_body_chars = MAX_EMBED_DESCRIPTION_CHARS
+        .saturating_sub(footer.chars().count() + separator.chars().count());
+    let truncated_body = truncate_with_ellipsis(&body, max_body_chars);
+
+    format!("{truncated_body}{separator}{footer}")
+}
+
+fn summarize_embeds(message: &Message) -> Option<String> {
+    let embed = message.embeds.first()?;
+
+    if embed.kind.as_deref() == Some("poll_result") {
+        let field_value = |name: &str| {
+            embed
+                .fields
+                .iter()
+                .find(|field| field.name == name)
+                .map(|field| field.value.as_str())
+        };
+        let question = field_value("poll_question_text");
+        let winner = field_value("victor_answer_text");
+        let total_votes = field_value("total_votes");
+
+        let mut lines = Vec::new();
+        match question {
+            Some(question) => lines.push(format!("**Poll result:** {question}")),
+            None => lines.push("**Poll result**".to_owned()),
+        }
+        if let Some(winner) = winner {
+            lines.push(format!("Winner: {winner}"));
+        }
+        if let Some(total_votes) = total_votes {
+            lines.push(format!("Total votes: {total_votes}"));
+        }
+        return Some(lines.join("\n"));
+    }
+
+    let mut parts = Vec::new();
+    if let Some(title) = embed.title.as_deref().filter(|s| !s.is_empty()) {
+        parts.push(format!("**{title}**"));
+    }
+    if let Some(description) = embed.description.as_deref().filter(|s| !s.is_empty()) {
+        parts.push(description.to_owned());
+    }
+
+    (!parts.is_empty()).then(|| parts.join("\n"))
+}
+
+fn truncate_with_ellipsis(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+
+    let keep = max_chars.saturating_sub(1);
+    let prefix: String = text.chars().take(keep).collect();
+    format!("{prefix}…")
+}
+
 #[cfg(test)]
 mod tests {
-    use super::Starboard;
+    use super::{
+        MAX_EMBED_DESCRIPTION_CHARS, Starboard, can_forward_message, fallback_description,
+        is_unforwardable_discord_json_error, is_unforwardable_message_error,
+    };
     use crate::db::Database;
-    use poise::serenity_prelude::MessageId;
+    use poise::serenity_prelude::{
+        self as serenity, DiscordJsonError, HttpError, Message, MessageFlags, MessageId,
+        MessageType,
+    };
+
+    fn test_message(kind: MessageType) -> Message {
+        let mut message = Message::default();
+        message.kind = kind;
+        message
+    }
 
     #[tokio::test]
     async fn claim_recent_message_is_atomic_and_idempotent() {
@@ -204,5 +457,77 @@ mod tests {
                 .await
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn forwardable_check_filters_system_voice_and_poll_messages() {
+        assert!(can_forward_message(&test_message(MessageType::Regular)));
+        assert!(can_forward_message(&test_message(MessageType::InlineReply)));
+        assert!(can_forward_message(&test_message(
+            MessageType::ChatInputCommand
+        )));
+        assert!(!can_forward_message(&test_message(MessageType::PinsAdd)));
+        assert!(!can_forward_message(&test_message(MessageType::Unknown(
+            46
+        ))));
+
+        let mut voice = test_message(MessageType::Regular);
+        voice.flags = Some(MessageFlags::IS_VOICE_MESSAGE);
+        assert!(!can_forward_message(&voice));
+    }
+
+    #[test]
+    fn detects_discord_unforwardable_message_error() {
+        let unforwardable: DiscordJsonError = serde_json::from_str(
+            r#"{
+                "code": 50035,
+                "message": "Invalid Form Body",
+                "errors": {
+                    "message_reference": {
+                        "_errors": [{
+                            "code": "MESSAGE_FORWARD_INVALID_TYPE",
+                            "message": "Cannot forward this message type"
+                        }]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        assert!(is_unforwardable_discord_json_error(&unforwardable));
+
+        let other_form_error: DiscordJsonError = serde_json::from_str(
+            r#"{
+                "code": 50035,
+                "message": "Invalid Form Body",
+                "errors": {
+                    "content": {
+                        "_errors": [{
+                            "code": "BASE_TYPE_MAX_LENGTH",
+                            "message": "Must be 2000 or fewer in length."
+                        }]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        assert!(!is_unforwardable_discord_json_error(&other_form_error));
+
+        let other = serenity::Error::Http(HttpError::InvalidWebhook);
+        assert!(!is_unforwardable_message_error(&other));
+    }
+
+    #[test]
+    fn fallback_description_bounds_length_and_preserves_jump_link() {
+        let mut message = test_message(MessageType::PinsAdd);
+        let link = "https://discord.com/channels/1/2/3";
+        let description = fallback_description(&message, link);
+        assert!(description.contains("Pinned a message"));
+        assert!(description.ends_with(&format!("[Jump to message]({link})")));
+
+        message.kind = MessageType::Regular;
+        message.content = "x".repeat(5_000);
+        let bounded = fallback_description(&message, link);
+        assert!(bounded.chars().count() <= MAX_EMBED_DESCRIPTION_CHARS);
+        assert!(bounded.ends_with(&format!("[Jump to message]({link})")));
     }
 }

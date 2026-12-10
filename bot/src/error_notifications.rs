@@ -254,7 +254,7 @@ fn format_alert(callsite: &ErrorCallsite, incident: &Incident) -> String {
         (Some(file), None) => file.clone(),
         (None, _) => "unknown source".to_owned(),
     };
-    let details = incident.latest_details.replace("```", "'''");
+    let details = strip_ansi_escapes(&incident.latest_details).replace("```", "'''");
     let prefix = format!(
         "🚨 **KingFisher error**\n\
          **Target:** `{}`\n\
@@ -269,6 +269,50 @@ fn format_alert(callsite: &ErrorCallsite, incident: &Incident) -> String {
     let available = MAX_ALERT_CHARS.saturating_sub(prefix.chars().count() + suffix.chars().count());
 
     format!("{prefix}{}{suffix}", truncate_chars(&details, available))
+}
+
+fn strip_ansi_escapes(value: &str) -> String {
+    let mut output = String::with_capacity(value.len());
+    let mut chars = value.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if ch != '\x1b' {
+            output.push(ch);
+            continue;
+        }
+
+        match chars.peek().copied() {
+            // CSI sequence: ESC [ <params> <intermediates> <final byte 0x40..=0x7E>
+            Some('[') => {
+                chars.next();
+                for next in chars.by_ref() {
+                    if ('@'..='~').contains(&next) {
+                        break;
+                    }
+                }
+            }
+            // OSC sequence: ESC ] ... (BEL or ESC \)
+            Some(']') => {
+                chars.next();
+                while let Some(next) = chars.next() {
+                    if next == '\x07' {
+                        break;
+                    }
+                    if next == '\x1b' && chars.peek() == Some(&'\\') {
+                        chars.next();
+                        break;
+                    }
+                }
+            }
+            // Other single-character ESC sequence
+            Some(_) => {
+                chars.next();
+            }
+            None => {}
+        }
+    }
+
+    output
 }
 
 fn truncate_chars(value: &str, max_chars: usize) -> &str {
@@ -383,6 +427,41 @@ mod tests {
         assert!(alert.chars().count() <= MAX_ALERT_CHARS);
         assert_eq!(alert.matches("```").count(), 2);
         assert!(alert.contains("Occurrences this hour:** 3"));
+    }
+
+    #[test]
+    fn alert_format_strips_ansi_escape_sequences() {
+        let callsite = ErrorCallsite {
+            target: "bot".to_owned(),
+            file: Some("bot/src/main.rs".to_owned()),
+            line: Some(162),
+        };
+        let incident = Incident {
+            recipient: UserId::new(1),
+            window_started: Instant::now(),
+            first_at: 1,
+            latest_at: 2,
+            occurrences: 1,
+            latest_details: concat!(
+                "Error in command `/yeet`:\n",
+                "   0: \x1b[91mUnknown interaction\x1b[0m\n",
+                "Location:\n",
+                "   \x1b[35mbot-lib/src/commands/yeet.rs\x1b[0m:\x1b[35m211\x1b[0m\n",
+                "\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\",
+            )
+            .to_owned(),
+            discord_message: None,
+            last_delivery_attempt: Instant::now(),
+            dirty: true,
+        };
+
+        let alert = format_alert(&callsite, &incident);
+        assert!(!alert.contains('\x1b'));
+        assert!(!alert.contains("[91m"));
+        assert!(!alert.contains("[0m"));
+        assert!(alert.contains("0: Unknown interaction"));
+        assert!(alert.contains("bot-lib/src/commands/yeet.rs:211"));
+        assert!(alert.contains("link"));
     }
 
     #[test]
