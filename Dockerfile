@@ -8,7 +8,7 @@ ARG RUST_VERSION=1.100
 ARG DEBIAN_RELEASE=trixie
 
 FROM rust:${RUST_VERSION}-slim-${DEBIAN_RELEASE} AS build
-# The image's gcc builds the bundled SQLite and ring; OpenSSL is for Serenity's native-tls.
+# The image's gcc builds the bundled SQLite and aws-lc; OpenSSL is for Serenity's native-tls.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends pkg-config libssl-dev \
     && rm -rf /var/lib/apt/lists/*

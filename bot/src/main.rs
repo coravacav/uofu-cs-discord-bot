@@ -61,7 +61,7 @@ async fn main() -> Result<()> {
 
     health::reset();
 
-    rustls::crypto::ring::default_provider()
+    rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
         .map_err(|_| eyre!("A rustls crypto provider was already installed"))?;
 

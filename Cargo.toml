@@ -30,7 +30,7 @@ tracing = "0.1"
 bot-lib = { path = 'bot-lib' }
 rand = "0.10"
 serde = { version = "1", default-features = false, features = ["derive", "rc"] }
-itertools = "0.15"
+itertools = "0.16"
 notify = "9"
 rustc-hash = "2"
 
