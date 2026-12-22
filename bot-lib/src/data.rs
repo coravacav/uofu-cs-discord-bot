@@ -41,6 +41,8 @@ pub struct RawAppState {
 impl RawAppState {
     pub fn new(config: Config, config_path: PathBuf, db: Database) -> Result<RawAppState> {
         let http = reqwest::Client::builder()
+            // The AUR serves an HTML bot check instead of JSON to clients without a user agent.
+            .user_agent(concat!("discord-bot/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(30))
             .build()
