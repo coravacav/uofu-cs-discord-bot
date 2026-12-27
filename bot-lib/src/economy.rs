@@ -1,3 +1,5 @@
+//! Persistent bank balances and the yeet leaderboard.
+
 use crate::db::Database;
 use color_eyre::eyre::{OptionExt, Result};
 use poise::serenity_prelude::UserId;
@@ -19,6 +21,20 @@ pub struct BankAccount {
 pub enum GambleOutcome {
     InsufficientFunds { balance: i64 },
     Settled { won: bool, balance: i64 },
+}
+
+/// Where an account ranks by balance, without identifying anyone else.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Standing {
+    /// Starts at 1. Equal balances share a place.
+    pub place: u64,
+    /// Whether anyone else has exactly the same balance.
+    pub tied: bool,
+    pub balance: i64,
+    /// The closest strictly higher balance.
+    pub above: Option<i64>,
+    /// The closest strictly lower balance.
+    pub below: Option<i64>,
 }
 
 fn load_account(conn: &Connection, user_id: u64) -> Result<Option<BankAccount>> {
@@ -156,6 +172,35 @@ impl Bank {
         })
         .await
     }
+
+    /// Returns `None` if the user has no account.
+    pub async fn standing(db: &Database, user_id: UserId) -> Result<Option<Standing>> {
+        let user_id = u64::from(user_id);
+        db.with(move |conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT \
+                        (SELECT COUNT(*) + 1 FROM bank_account WHERE balance > me.balance), \
+                        (SELECT COUNT(*) > 1 FROM bank_account WHERE balance = me.balance), \
+                        me.balance, \
+                        (SELECT MIN(balance) FROM bank_account WHERE balance > me.balance), \
+                        (SELECT MAX(balance) FROM bank_account WHERE balance < me.balance) \
+                     FROM bank_account me WHERE me.user_id = ?1",
+                    [user_id],
+                    |row| {
+                        Ok(Standing {
+                            place: row.get(0)?,
+                            tied: row.get(1)?,
+                            balance: row.get(2)?,
+                            above: row.get(3)?,
+                            below: row.get(4)?,
+                        })
+                    },
+                )
+                .optional()?)
+        })
+        .await
+    }
 }
 
 pub struct YeetLeaderboard;
@@ -189,7 +234,7 @@ impl YeetLeaderboard {
 
 #[cfg(test)]
 mod tests {
-    use super::{Bank, GambleOutcome, YeetLeaderboard};
+    use super::{Bank, GambleOutcome, Standing, YeetLeaderboard};
     use crate::db::Database;
     use poise::serenity_prelude::UserId;
 
@@ -238,5 +283,74 @@ mod tests {
         assert_eq!(YeetLeaderboard::increment(&db, first).await.unwrap(), 2);
         assert_eq!(YeetLeaderboard::increment(&db, second).await.unwrap(), 1);
         assert_eq!(YeetLeaderboard::rankings(&db).await.unwrap()[0], (first, 2));
+    }
+    async fn db_with_balances(balances: &[(u64, i64)]) -> Database {
+        let db = Database::open_in_memory().unwrap();
+        for &(user_id, balance) in balances {
+            Bank::change(&db, UserId::new(user_id), balance, "test".to_owned())
+                .await
+                .unwrap();
+        }
+        db
+    }
+
+    #[tokio::test]
+    async fn standing_shows_place_and_neighbouring_balances() {
+        let db = db_with_balances(&[(1, 10), (2, 50), (3, -5), (4, 50), (5, 90)]).await;
+        let standing = async |user_id| Bank::standing(&db, UserId::new(user_id)).await.unwrap();
+
+        let first = Standing {
+            place: 1,
+            tied: false,
+            balance: 90,
+            above: None,
+            below: Some(50),
+        };
+        assert_eq!(standing(5).await, Some(first));
+
+        let tied_for_second = Standing {
+            place: 2,
+            tied: true,
+            balance: 50,
+            above: Some(90),
+            below: Some(10),
+        };
+        assert_eq!(standing(2).await, Some(tied_for_second));
+        assert_eq!(standing(4).await, Some(tied_for_second));
+
+        let fourth = Standing {
+            place: 4,
+            tied: false,
+            balance: 10,
+            above: Some(50),
+            below: Some(-5),
+        };
+        assert_eq!(standing(1).await, Some(fourth));
+
+        let last = Standing {
+            place: 5,
+            tied: false,
+            balance: -5,
+            above: Some(10),
+            below: None,
+        };
+        assert_eq!(standing(3).await, Some(last));
+
+        assert_eq!(standing(6).await, None);
+    }
+
+    #[tokio::test]
+    async fn standing_of_sole_account_has_no_neighbours() {
+        let db = db_with_balances(&[(1, 10)]).await;
+        assert_eq!(
+            Bank::standing(&db, UserId::new(1)).await.unwrap(),
+            Some(Standing {
+                place: 1,
+                tied: false,
+                balance: 10,
+                above: None,
+                below: None,
+            })
+        );
     }
 }

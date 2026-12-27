@@ -471,6 +471,7 @@ pub async fn debug_print_channel_names(ctx: PoiseContext<'_>) -> Result<()> {
     Ok(())
 }
 
+/// For Stefan only, replace every class channel with an empty copy
 #[poise::command(
     slash_command,
     required_permissions = "MANAGE_CHANNELS",
