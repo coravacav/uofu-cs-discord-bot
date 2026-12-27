@@ -120,6 +120,7 @@ async fn main() -> Result<()> {
                 extract_current_channel(),
                 healthcheck_classes(),
                 help(),
+                highlights(),
                 list_classes(),
                 message_limit(),
                 mod_abuse(),
