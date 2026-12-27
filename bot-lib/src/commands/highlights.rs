@@ -11,7 +11,7 @@ use poise::serenity_prelude::{
 };
 use rustc_hash::FxHashMap;
 use std::{cmp::Reverse, fmt::Write, time::Duration};
-use tokio::time::Instant;
+use tokio::{sync::Mutex, time::Instant};
 
 const DEFAULT_WINDOW: Duration = Duration::from_secs(60 * 60 * 24 * 30);
 /// The most messages Discord returns per request.
@@ -26,6 +26,10 @@ const MAX_SCAN_TIME: Duration = Duration::from_secs(3 * 60);
 const MAX_CHANNEL_LOOKUPS: usize = 25;
 /// Keeps the reply well below Discord's 2,000 character limit.
 const MAX_LISTED_CHANNELS: usize = 25;
+
+/// Held while reading history. Discord's rate limit on a channel's messages is shared with posting
+/// to it, so parallel scans would delay new starboard posts.
+static SCAN_LOCK: Mutex<()> = Mutex::const_new(());
 
 /// Show how many starboard messages came from each channel
 #[poise::command(slash_command, ephemeral = true, guild_only)]
@@ -44,7 +48,7 @@ pub async fn highlights(
         .await
         .ok_or_eyre("Couldn't get member")?;
 
-    // Starboards the caller can't see are skipped, their totals are private too.
+    // Starboards the caller can't read are skipped, their totals are private too.
     let starboard_ids: Vec<_> = {
         let config = ctx.data().config();
         let guild = ctx.guild().ok_or_eyre("Couldn't get guild")?;
@@ -57,21 +61,30 @@ pub async fn highlights(
                 guild
                     .channels
                     .get(channel_id)
-                    .is_some_and(|channel| can_view(&guild, channel, &member))
+                    .is_some_and(|channel| can_read_history(&guild, channel, &member))
             })
             .collect()
     };
 
     if starboard_ids.is_empty() {
-        ctx.say("There's no starboard here that you can see.")
+        ctx.say("There's no starboard here that you can read.")
             .await?;
         return Ok(());
     }
 
+    let Ok(scan_guard) = SCAN_LOCK.try_lock() else {
+        ctx.say("Someone's already looking through the starboard, try again in a bit.")
+            .await?;
+        return Ok(());
+    };
+
     // Reading the history can take a while.
     ctx.defer_ephemeral().await?;
 
-    let scan = match scan_starboards(ctx, &starboard_ids, cutoff).await {
+    let scan = scan_starboards(ctx, &starboard_ids, cutoff).await;
+    drop(scan_guard);
+
+    let scan = match scan {
         Ok(scan) => scan,
         Err(error) => {
             ctx.say("I couldn't read the starboard, please try again later.")
@@ -253,6 +266,13 @@ fn can_view(guild: &Guild, channel: &GuildChannel, member: &Member) -> bool {
         .contains(Permissions::VIEW_CHANNEL)
 }
 
+/// Returns whether `member` could count the posts in `channel` themselves.
+fn can_read_history(guild: &Guild, channel: &GuildChannel, member: &Member) -> bool {
+    guild
+        .user_permissions_in(channel, member)
+        .contains(Permissions::VIEW_CHANNEL | Permissions::READ_MESSAGE_HISTORY)
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct Highlights {
     /// The channels to list, most posts first.
@@ -339,7 +359,8 @@ mod tests {
         message
     }
 
-    /// A guild where @everyone sees channel 10, but channel 20 needs role 5.
+    /// A guild where @everyone sees channel 10, but channel 20 needs role 5. Reading history needs
+    /// role 6.
     fn test_guild() -> Guild {
         let role = |id: &str, permissions: &str| {
             serde_json::json!({
@@ -349,6 +370,7 @@ mod tests {
             })
         };
         let view = Permissions::VIEW_CHANNEL.bits().to_string();
+        let history = Permissions::READ_MESSAGE_HISTORY.bits().to_string();
         serde_json::from_value(serde_json::json!({
             "id": "1", "name": "guild", "owner_id": "2", "afk_timeout": 60,
             "verification_level": 0, "default_message_notifications": 0,
@@ -356,7 +378,7 @@ mod tests {
             "premium_tier": 0, "preferred_locale": "en-US", "nsfw_level": 0,
             "premium_progress_bar_enabled": false, "joined_at": "2024-01-01T00:00:00Z",
             "large": false, "unavailable": false, "member_count": 1,
-            "roles": [role("1", &view), role("5", "0")],
+            "roles": [role("1", &view), role("5", "0"), role("6", &history)],
             "emojis": [], "features": [], "stickers": [], "voice_states": [], "members": [],
             "presences": [], "stage_instances": [], "guild_scheduled_events": [], "threads": [],
             "channels": [
@@ -475,6 +497,35 @@ mod tests {
         let mut elsewhere = channel(10, 0, None);
         elsewhere.guild_id = 7.into();
         assert_eq!(source(&elsewhere, &[]), None);
+    }
+
+    #[test]
+    fn starboards_need_view_and_history_permissions() {
+        let guild = test_guild();
+        let can_read = |channel: &GuildChannel, roles: &[&str]| {
+            can_read_history(&guild, channel, &test_member(roles))
+        };
+
+        let public = &guild.channels[&ChannelId::new(10)];
+        assert!(can_view(&guild, public, &test_member(&[])));
+        assert!(!can_read(public, &[]), "seeing the channel isn't enough");
+        assert!(can_read(public, &["6"]));
+
+        let private = &guild.channels[&ChannelId::new(20)];
+        assert!(!can_read(private, &["6"]), "history without view");
+        assert!(can_read(private, &["5", "6"]));
+
+        // The server allows reading history, but this channel denies it.
+        let history = Permissions::READ_MESSAGE_HISTORY.bits().to_string();
+        let no_history: GuildChannel = serde_json::from_value(channel_json(
+            30,
+            0,
+            None,
+            serde_json::json!([{ "id": "1", "type": 0, "allow": "0", "deny": history }]),
+        ))
+        .unwrap();
+        assert!(can_view(&guild, &no_history, &test_member(&["6"])));
+        assert!(!can_read(&no_history, &["6"]));
     }
 
     #[test]
