@@ -1,3 +1,5 @@
+//! State shared by all commands, event handlers and background tasks.
+
 use crate::{
     commands::{BankIncomeState, ClipThatState, YeetState},
     config::{Config, ReplyCooldowns},

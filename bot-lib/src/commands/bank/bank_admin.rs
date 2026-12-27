@@ -3,6 +3,7 @@ use crate::{commands::is_stefan, data::PoiseContext, economy::Bank, utils::SayTh
 use color_eyre::eyre::Result;
 use poise::serenity_prelude::{Mentionable, User};
 
+/// Inspect and manage other people's bank accounts
 #[poise::command(
     slash_command,
     subcommands(

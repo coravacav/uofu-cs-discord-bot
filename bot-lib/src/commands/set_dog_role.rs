@@ -1,6 +1,7 @@
 use crate::data::PoiseContext;
 use color_eyre::eyre::{OptionExt, Result, WrapErr};
 
+/// Give yourself the woof role
 #[poise::command(slash_command, rename = "woof", ephemeral = true, guild_only)]
 pub async fn add_dog_role(ctx: PoiseContext<'_>) -> Result<()> {
     let author = ctx.author();
@@ -20,6 +21,7 @@ pub async fn add_dog_role(ctx: PoiseContext<'_>) -> Result<()> {
     Ok(())
 }
 
+/// Remove your woof role
 #[poise::command(slash_command, rename = "muzzle", ephemeral = true, guild_only)]
 pub async fn remove_dog_role(ctx: PoiseContext<'_>) -> Result<()> {
     let author = ctx.author();

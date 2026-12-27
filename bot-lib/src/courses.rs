@@ -1,3 +1,5 @@
+//! The U of U course catalog, fetched from Coursedog and cached in `debug.json`.
+
 use crate::data::State;
 use color_eyre::eyre::{Context, Result, eyre};
 use parking_lot::RwLock;

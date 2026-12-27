@@ -3,6 +3,7 @@ use color_eyre::eyre::Result;
 use poise::serenity_prelude::Mentionable;
 use rand::RngExt;
 
+/// Flip a coin, optionally saying what it's for
 #[poise::command(slash_command, rename = "coinflip")]
 pub async fn coinflip(ctx: PoiseContext<'_>, optional_explanation: Option<String>) -> Result<()> {
     let heads = rand::rng().random_bool(0.5);

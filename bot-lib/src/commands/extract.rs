@@ -27,6 +27,7 @@ use crate::{
 const MAX_CONCURRENT_CHANNEL_BACKUPS: usize = 3;
 const MAX_CONCURRENT_ATTACHMENT_DOWNLOADS: usize = 8;
 
+/// For Stefan only, back up the messages of every class channel
 #[poise::command(slash_command, ephemeral = true, guild_only, check = is_stefan)]
 pub async fn extract_all_class_channels(ctx: PoiseContext<'_>) -> Result<()> {
     ctx.defer_ephemeral().await?;
@@ -62,6 +63,7 @@ pub async fn extract_all_class_channels(ctx: PoiseContext<'_>) -> Result<()> {
     Ok(())
 }
 
+/// For Stefan only, back up the messages of this channel
 #[poise::command(slash_command, ephemeral = true, guild_only, check = is_stefan)]
 pub async fn extract_current_channel(ctx: PoiseContext<'_>) -> Result<()> {
     let channel_id = ctx.channel_id();
