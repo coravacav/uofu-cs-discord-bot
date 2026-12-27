@@ -12,6 +12,7 @@ use std::{
 const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0001_initial.sql"),
     include_str!("../migrations/0002_yeet_time.sql"),
+    include_str!("../migrations/0003_timeout_score.sql"),
 ];
 
 const DEFAULT_DB_PATH: &str = "db/kingfisher.sqlite";

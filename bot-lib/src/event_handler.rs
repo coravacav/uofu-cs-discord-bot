@@ -6,6 +6,7 @@ use crate::{
     handle_starboards::handle_starboards,
     message_limit::track_message_for_limit,
     text_detection::{kingfisher_reply_reactions, text_detection_and_reaction},
+    timeout_leaderboard::track_member_timeout,
     utils::ForwardRefToTracing,
 };
 use color_eyre::eyre::Result;
@@ -104,6 +105,15 @@ pub async fn event_handler(
             }
 
             handle_starboards(ctx, data, &message, reaction)
+                .await
+                .trace_err_ok();
+        }
+        serenity::FullEvent::GuildMemberUpdate {
+            old_if_available,
+            event,
+            ..
+        } => {
+            track_member_timeout(&data.db, old_if_available.as_ref(), event)
                 .await
                 .trace_err_ok();
         }

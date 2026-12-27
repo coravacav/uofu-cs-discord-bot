@@ -39,6 +39,7 @@ help_text = """
 - `/yoink <user>`: Vote to end a yeet early.
 - `/fastest_yeets`: Quickest yeets.
 - `/timeout <duration>`: Timeout yourself for a parsable duration (e.g. 1d, 1h, 1m). Discord sets a limit at 4 weeks.
+- `/timeoutboard`: See who gets timed out the most.
 - `/aur <query> <amount>`: Queries the AUR. Can only display the top 20 entries at maximum.
 - `/reroll_reply`: Reroll the last reply kingfisher made to you.
 - `/highlights [time]`: Starboard posts per channel.

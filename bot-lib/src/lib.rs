@@ -16,6 +16,7 @@ mod lang;
 pub(crate) mod message_limit;
 mod starboard;
 mod text_detection;
+mod timeout_leaderboard;
 pub mod utils;
 
 pub use courses::update_course_list;
