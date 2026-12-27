@@ -9,7 +9,7 @@ use parking_lot::Mutex;
 use poise::CreateReply;
 use poise::serenity_prelude::{
     ChannelId, Context, CreateAllowedMentions, CreateMessage, EditMember, EditMessage, GuildId,
-    Mentionable, Message, MessageBuilder, MessageId, ReactionType, User, UserId,
+    Member, Mentionable, Message, MessageBuilder, MessageId, ReactionType, User, UserId,
 };
 use rand::RngExt;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -93,8 +93,8 @@ pub const YEET_REFRESH_CHARGE_SECONDS: u64 = 3600;
 pub const YEET_VOTING_SECONDS: u64 = 90;
 pub const YEET_PARRY_SECONDS: u64 = 5;
 pub const YEET_PARRY_COOLDOWN_SECONDS: u64 = 60;
-/// Discord may round the end of a timeout, so allow this much difference.
-const YEET_TIMEOUT_TOLERANCE_SECONDS: u64 = 1;
+/// Allows for rounding when comparing the ends of timeouts.
+const YEET_TIMEOUT_TOLERANCE_MILLIS: u64 = 1;
 const FASTEST_YEETS_SHOWN: u32 = 10;
 const MAX_MESSAGE_CHARS: usize = 2000;
 const STARBOARD_EXCLUSION_TTL: Duration = Duration::from_secs(60 * 60 * 24 * 7);
@@ -173,8 +173,15 @@ impl YeetState {
         timeouts.insert(target, timeout);
     }
 
-    fn forget_yeet_timeout(&self, target: YoinkTarget) {
-        self.yeet_timeouts.lock().remove(&target);
+    /// Stops tracking the yeet ending at `end`, but keeps a newer one.
+    fn forget_yeet_timeout(&self, target: YoinkTarget, end: jiff::Timestamp) {
+        let mut timeouts = self.yeet_timeouts.lock();
+        if timeouts
+            .get(&target)
+            .is_some_and(|timeout| timeout.end == end)
+        {
+            timeouts.remove(&target);
+        }
     }
 
     fn active_yeet_timeout(&self, target: YoinkTarget) -> Option<YeetTimeout> {
@@ -567,7 +574,8 @@ fn decide_yeet(
         VoteResult::Nay => (yeeter, victim, nay, yay),
         VoteResult::Both => {
             return YeetOutcome {
-                targets: vec![victim, yeeter],
+                // Someone who yeets themselves is only one target.
+                targets: [victim, yeeter].into_iter().unique().collect(),
                 shooters: yay.iter().chain(nay).unique().copied().collect(),
                 parried: false,
             };
@@ -617,7 +625,7 @@ pub async fn handle_yeeting(ctx: &Context, data: &State, message: &Message) -> R
             finish_yeet(ctx, data, message, yeet_context, result).await
         }
         Some(ActiveVote::Yoink(yoink_context)) => {
-            let finished = finish_yoink(ctx, message, &yoink_context).await;
+            let finished = finish_yoink(ctx, &data.yeet, message, &yoink_context).await;
             data.yeet.release_yoink(yoink_context.target);
             finished
         }
@@ -684,7 +692,7 @@ async fn finish_yeet(
     let shooters: Arc<[UserId]> = shooters.into();
 
     let announcement = match (result, parried) {
-        (VoteResult::Both, _) => Some(
+        (VoteResult::Both, _) if targets.len() > 1 => Some(
             "Whoops. Discord decided to be bad and didn't allow KingFisher to yeet only one. How about two? :)"
                 .to_owned(),
         ),
@@ -698,7 +706,7 @@ async fn finish_yeet(
             yeeter.mention(),
             victim.mention()
         )),
-        (_, false) => None,
+        _ => None,
     };
 
     if let Some(announcement) = announcement {
@@ -746,9 +754,13 @@ async fn finish_yeet(
                         .map(|_| ())
                         .trace_err_ok(),
 
-                    Err(_) => fail_to_yeet_after_vote(ctx, &yeet_context, &shooters, &target)
-                        .await
-                        .trace_err_ok(),
+                    Err(error) => {
+                        // Expected for mods, who can't be timed out.
+                        tracing::warn!(?error, %target, "Failed to yeet");
+                        fail_to_yeet_after_vote(ctx, &yeet_context, &shooters, &target)
+                            .await
+                            .trace_err_ok()
+                    }
                 };
             }
         });
@@ -776,16 +788,22 @@ async fn apply_yeet(ctx: &Context, yeet: &YeetState, target: YoinkTarget) -> Res
         return Ok(AppliedYeet::AlreadyLonger);
     }
 
-    guild_id.timeout_until(ctx, &user_id, end).await?;
+    let member = guild_id.timeout_until(ctx, &user_id, end).await?;
 
-    let timeout = YeetTimeout::new(end);
-    if plan == YeetPlan::Yeet {
-        yeet.track_yeet_timeout(target, timeout.clone());
-    } else {
-        yeet.forget_yeet_timeout(target);
+    // Track the end as Discord stored it, to tell it apart from a mod's timeout.
+    match member_disabled_until(&member)? {
+        Some(end) if plan == YeetPlan::Yeet => {
+            let timeout = YeetTimeout::new(end);
+            yeet.track_yeet_timeout(target, timeout.clone());
+            Ok(AppliedYeet::TimedOut(timeout))
+        }
+        _ => {
+            if let Some(tracked_end) = tracked_end {
+                yeet.forget_yeet_timeout(target, tracked_end);
+            }
+            Ok(AppliedYeet::TimedOut(YeetTimeout::new(end)))
+        }
     }
-
-    Ok(AppliedYeet::TimedOut(timeout))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -801,12 +819,12 @@ enum YeetPlan {
 /// Decides what a yeet does to a member's current timeout. `tracked_end` is the
 /// end of the last yeet they got, if it isn't over.
 fn plan_yeet(
-    disabled_until: Option<i64>,
+    disabled_until: Option<jiff::Timestamp>,
     tracked_end: Option<jiff::Timestamp>,
     yeet_end: jiff::Timestamp,
     now: jiff::Timestamp,
 ) -> YeetPlan {
-    let Some(until) = disabled_until.filter(|until| *until > now.as_second()) else {
+    let Some(until) = disabled_until.filter(|until| *until > now) else {
         return YeetPlan::Yeet;
     };
 
@@ -815,7 +833,7 @@ fn plan_yeet(
 
     if is_from_yeet {
         YeetPlan::Yeet
-    } else if until < yeet_end.as_second() {
+    } else if until < yeet_end {
         YeetPlan::Extend
     } else {
         YeetPlan::LeaveAlone
@@ -916,13 +934,14 @@ enum TimeoutStatus {
 
 /// Compares a member's current timeout with the one a yeet gave them.
 fn timeout_status(
-    disabled_until: Option<i64>,
+    disabled_until: Option<jiff::Timestamp>,
     yeet_end: jiff::Timestamp,
     now: jiff::Timestamp,
 ) -> TimeoutStatus {
     match disabled_until {
-        Some(until) if until > now.as_second() => {
-            if until.abs_diff(yeet_end.as_second()) <= YEET_TIMEOUT_TOLERANCE_SECONDS {
+        Some(until) if until > now => {
+            let difference = until.as_millisecond().abs_diff(yeet_end.as_millisecond());
+            if difference <= YEET_TIMEOUT_TOLERANCE_MILLIS {
                 TimeoutStatus::Yeeted
             } else {
                 TimeoutStatus::Replaced
@@ -932,32 +951,43 @@ fn timeout_status(
     }
 }
 
-/// Fetches when a member's timeout ends, in Unix seconds.
+/// When a member's timeout ends, to the millisecond.
+fn member_disabled_until(member: &Member) -> Result<Option<jiff::Timestamp>> {
+    Ok(member
+        .communication_disabled_until
+        .map(|until| {
+            jiff::Timestamp::from_millisecond(
+                until.unix_timestamp() * 1000 + i64::from(until.millisecond()),
+            )
+        })
+        .transpose()?)
+}
+
+/// Fetches when a member's timeout ends.
 ///
 /// Skips the cache, which may not have caught up with a mod's timeout.
 async fn fetch_disabled_until(
     ctx: &Context,
     (guild_id, user_id): YoinkTarget,
-) -> Result<Option<i64>> {
-    let member = ctx.http.get_member(guild_id, user_id).await?;
-
-    Ok(member
-        .communication_disabled_until
-        .map(|until| until.unix_timestamp()))
+) -> Result<Option<jiff::Timestamp>> {
+    member_disabled_until(&ctx.http.get_member(guild_id, user_id).await?)
 }
 
-async fn fetch_timeout_status(
+/// Checks whether a yeet can still be yoinked, and stops tracking it if not.
+async fn check_yeet_timeout(
     ctx: &Context,
+    yeet: &YeetState,
     target: YoinkTarget,
     timeout: &YeetTimeout,
 ) -> Result<TimeoutStatus> {
     let disabled_until = fetch_disabled_until(ctx, target).await?;
+    let status = timeout_status(disabled_until, timeout.end, jiff::Timestamp::now());
 
-    Ok(timeout_status(
-        disabled_until,
-        timeout.end,
-        jiff::Timestamp::now(),
-    ))
+    if status != TimeoutStatus::Yeeted {
+        yeet.forget_yeet_timeout(target, timeout.end);
+    }
+
+    Ok(status)
 }
 
 /// Vote to bring a yeeted user back early
@@ -978,7 +1008,18 @@ pub async fn yoink(
         return Ok(());
     };
 
-    match fetch_timeout_status(ctx.serenity_context(), target, &timeout).await? {
+    let status = match check_yeet_timeout(ctx.serenity_context(), yeet, target, &timeout).await {
+        Ok(status) => status,
+        Err(error) => {
+            // Expected if they left the server.
+            tracing::warn!(?error, "Failed to check who to yoink");
+            ctx.say("Couldn't look them up. Are they still in the server?")
+                .await?;
+            return Ok(());
+        }
+    };
+
+    match status {
         TimeoutStatus::Yeeted => {}
         TimeoutStatus::Over => {
             ctx.say("They're already back!").await?;
@@ -1028,6 +1069,7 @@ pub async fn yoink(
 
 async fn finish_yoink(
     ctx: &Context,
+    yeet: &YeetState,
     message: &Message,
     YoinkContext { target, timeout }: &YoinkContext,
 ) -> Result<()> {
@@ -1038,9 +1080,33 @@ async fn finish_yoink(
         get_unique_non_kingfisher_voters(ctx.clone(), channel_id, message.id, YEET_YES_REACTION)
             .await;
     channel_id.delete_message(ctx, message.id).await.ok();
-    let voters = voters?;
 
-    let announcement = match fetch_timeout_status(ctx, *target, timeout).await? {
+    let checked: Result<_> = async {
+        Ok((
+            voters?,
+            check_yeet_timeout(ctx, yeet, *target, timeout).await?,
+        ))
+    }
+    .await;
+
+    let (voters, status) = match checked {
+        Ok(checked) => checked,
+        Err(error) => {
+            channel_id
+                .send_message(
+                    ctx,
+                    CreateMessage::new().content(format!(
+                        "Something went wrong, so I couldn't yoink {}.",
+                        user_id.mention()
+                    )),
+                )
+                .await
+                .trace_err_ok();
+            return Err(error).wrap_err("Couldn't check a yoink vote");
+        }
+    };
+
+    let announcement = match status {
         TimeoutStatus::Over => return Ok(()),
         TimeoutStatus::Replaced => format!(
             "{} can't be yoinked anymore, their timeout isn't from that yeet.",
@@ -1052,6 +1118,7 @@ async fn finish_yoink(
                 .await
             {
                 Ok(_) => {
+                    yeet.forget_yeet_timeout(*target, timeout.end);
                     timeout.yoinked.notify_one();
                     format!(
                         "User {} has been yoinked back!\nBrought to you by: {}",
@@ -1169,44 +1236,89 @@ mod tests {
     }
 
     #[test]
-    fn only_the_yeet_timeout_can_be_yoinked() {
-        let now = jiff::Timestamp::from_second(1_000).unwrap();
-        let end = jiff::Timestamp::from_millisecond(1_200_900).unwrap();
-        let status = |until| timeout_status(until, end, now);
+    fn yeeting_yourself_is_a_single_target() {
+        assert_eq!(
+            decide_yeet(
+                YEETER,
+                YEETER,
+                VoteResult::Both,
+                false,
+                &[YAY_VOTER],
+                &[NAY_VOTER]
+            ),
+            outcome(&[YEETER], &[YAY_VOTER, NAY_VOTER], false)
+        );
+    }
 
-        assert_eq!(status(Some(1_200)), TimeoutStatus::Yeeted);
-        assert_eq!(status(Some(1_201)), TimeoutStatus::Yeeted);
-        assert_eq!(status(Some(1_202)), TimeoutStatus::Replaced);
-        assert_eq!(status(Some(1_198)), TimeoutStatus::Replaced);
-        assert_eq!(status(Some(90_000)), TimeoutStatus::Replaced);
-        assert_eq!(status(Some(1_000)), TimeoutStatus::Over);
+    fn at_ms(millisecond: i64) -> jiff::Timestamp {
+        jiff::Timestamp::from_millisecond(millisecond).unwrap()
+    }
+
+    #[test]
+    fn member_timeouts_keep_their_milliseconds() {
+        let mut member = Member::default();
+        assert_eq!(member_disabled_until(&member).unwrap(), None);
+
+        member.communication_disabled_until =
+            Some("2026-01-02T03:04:05.678901+00:00".parse().unwrap());
+        assert_eq!(
+            member_disabled_until(&member).unwrap(),
+            Some("2026-01-02T03:04:05.678Z".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn only_the_yeet_timeout_can_be_yoinked() {
+        let status = |until: Option<i64>| {
+            timeout_status(until.map(at_ms), at_ms(1_200_900), at_ms(1_000_000))
+        };
+
+        assert_eq!(status(Some(1_200_900)), TimeoutStatus::Yeeted);
+        assert_eq!(status(Some(1_200_899)), TimeoutStatus::Yeeted);
+        assert_eq!(status(Some(1_200_901)), TimeoutStatus::Yeeted);
+
+        assert_eq!(status(Some(1_200_898)), TimeoutStatus::Replaced);
+        assert_eq!(status(Some(1_200_902)), TimeoutStatus::Replaced);
+        assert_eq!(status(Some(1_200_400)), TimeoutStatus::Replaced);
+        assert_eq!(status(Some(1_201_400)), TimeoutStatus::Replaced);
+        assert_eq!(status(Some(90_000_000)), TimeoutStatus::Replaced);
+
+        assert_eq!(status(Some(1_000_000)), TimeoutStatus::Over);
         assert_eq!(status(None), TimeoutStatus::Over);
     }
 
     #[test]
     fn yeets_only_replace_their_own_or_shorter_timeouts() {
-        let at = |second| jiff::Timestamp::from_second(second).unwrap();
-        let (now, yeet_end) = (at(1_000), at(1_300));
-        let plan = |until, tracked: Option<i64>| plan_yeet(until, tracked.map(at), yeet_end, now);
+        let plan = |until: Option<i64>, tracked: Option<i64>| {
+            plan_yeet(
+                until.map(at_ms),
+                tracked.map(at_ms),
+                at_ms(1_300_000),
+                at_ms(1_000_000),
+            )
+        };
 
         // Not timed out, or no longer.
         assert_eq!(plan(None, None), YeetPlan::Yeet);
-        assert_eq!(plan(Some(1_000), None), YeetPlan::Yeet);
-        assert_eq!(plan(None, Some(1_200)), YeetPlan::Yeet);
+        assert_eq!(plan(Some(1_000_000), None), YeetPlan::Yeet);
+        assert_eq!(plan(None, Some(1_200_000)), YeetPlan::Yeet);
 
         // Still serving a yeet.
-        assert_eq!(plan(Some(1_200), Some(1_200)), YeetPlan::Yeet);
-        assert_eq!(plan(Some(1_201), Some(1_200)), YeetPlan::Yeet);
+        assert_eq!(plan(Some(1_200_000), Some(1_200_000)), YeetPlan::Yeet);
+        assert_eq!(plan(Some(1_200_001), Some(1_200_000)), YeetPlan::Yeet);
 
         // Timed out by something else.
-        assert_eq!(plan(Some(1_200), None), YeetPlan::Extend);
-        assert_eq!(plan(Some(1_299), None), YeetPlan::Extend);
-        assert_eq!(plan(Some(1_300), None), YeetPlan::LeaveAlone);
-        assert_eq!(plan(Some(90_000), None), YeetPlan::LeaveAlone);
+        assert_eq!(plan(Some(1_000_001), None), YeetPlan::Extend);
+        assert_eq!(plan(Some(1_299_999), None), YeetPlan::Extend);
+        assert_eq!(plan(Some(1_300_000), None), YeetPlan::LeaveAlone);
+        assert_eq!(plan(Some(90_000_000), None), YeetPlan::LeaveAlone);
 
         // Timed out by something else on top of a yeet.
-        assert_eq!(plan(Some(1_250), Some(1_200)), YeetPlan::Extend);
-        assert_eq!(plan(Some(90_000), Some(1_200)), YeetPlan::LeaveAlone);
+        assert_eq!(plan(Some(1_200_500), Some(1_200_000)), YeetPlan::Extend);
+        assert_eq!(
+            plan(Some(90_000_000), Some(1_200_000)),
+            YeetPlan::LeaveAlone
+        );
     }
 
     #[test]
@@ -1228,7 +1340,11 @@ mod tests {
                 .is_none()
         );
 
-        yeet.forget_yeet_timeout(target);
+        // An older yeet ending doesn't affect this one.
+        yeet.forget_yeet_timeout(target, end - Duration::from_secs(60));
+        assert_eq!(yeet.active_yeet_timeout(target).unwrap().end, end);
+
+        yeet.forget_yeet_timeout(target, end);
         assert!(yeet.active_yeet_timeout(target).is_none());
     }
 
