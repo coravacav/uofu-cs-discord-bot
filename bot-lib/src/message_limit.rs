@@ -1,3 +1,5 @@
+//! Daily message limits, which time out members who go over them.
+
 use crate::{data::State, db::Database, utils::TimeoutExt};
 use color_eyre::eyre::Result;
 use jiff::{Timestamp, ZonedDateTime, tz::TimeZone};

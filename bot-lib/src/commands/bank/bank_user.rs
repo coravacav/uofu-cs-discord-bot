@@ -1,7 +1,7 @@
 use super::build_history_message;
 use crate::{
     data::PoiseContext,
-    economy::{Bank, GambleOutcome},
+    economy::{Bank, GambleOutcome, Standing},
     utils::SayThenDelete,
 };
 use color_eyre::eyre::Result;
@@ -71,9 +71,10 @@ impl BankIncomeState {
     }
 }
 
+/// Earn, gamble and inspect your KingFisher coins
 #[poise::command(
     slash_command,
-    subcommands("balance", "income", "gamble", "history", "casino")
+    subcommands("balance", "income", "gamble", "history", "leaderboard", "casino")
 )]
 pub async fn bank(_ctx: PoiseContext<'_>) -> Result<()> {
     Ok(())
@@ -195,6 +196,42 @@ pub async fn history(ctx: PoiseContext<'_>) -> Result<()> {
     Ok(())
 }
 
+/// Deliberately anonymous: other people are only ever shown as a balance.
+fn build_standing_message(standing: Option<Standing>) -> String {
+    let Some(Standing {
+        place,
+        tied,
+        balance,
+        above,
+        below,
+    }) = standing
+    else {
+        return String::from("You don't have an account yet, get one with `/bank income`");
+    };
+
+    let tied = if tied { " (tied)" } else { "" };
+    let above = above.map_or_else(
+        || String::from("Nobody is above you"),
+        |balance| format!("Next above you: {balance}"),
+    );
+    let below = below.map_or_else(
+        || String::from("Nobody is below you"),
+        |balance| format!("Next below you: {balance}"),
+    );
+
+    format!("### Your place: #{place}{tied}\n{above}\n**Your balance: {balance}**\n{below}")
+}
+
+/// See your place on the leaderboard and the balances right above and below you
+#[poise::command(slash_command, ephemeral = true)]
+pub async fn leaderboard(ctx: PoiseContext<'_>) -> Result<()> {
+    let standing = Bank::standing(&ctx.data().db, ctx.author().id).await?;
+
+    ctx.say(build_standing_message(standing)).await?;
+
+    Ok(())
+}
+
 /// Start the casino games
 #[poise::command(slash_command, ephemeral = true)]
 pub async fn casino(ctx: PoiseContext<'_>) -> Result<()> {
@@ -242,4 +279,35 @@ pub async fn casino(ctx: PoiseContext<'_>) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_standing_message;
+    use crate::economy::Standing;
+
+    #[test]
+    fn standing_message_covers_neighbours_ties_and_missing_account() {
+        assert_eq!(
+            build_standing_message(Some(Standing {
+                place: 2,
+                tied: true,
+                balance: 50,
+                above: Some(80),
+                below: Some(-3),
+            })),
+            "### Your place: #2 (tied)\nNext above you: 80\n**Your balance: 50**\nNext below you: -3"
+        );
+        assert_eq!(
+            build_standing_message(Some(Standing {
+                place: 1,
+                tied: false,
+                balance: 50,
+                above: None,
+                below: None,
+            })),
+            "### Your place: #1\nNobody is above you\n**Your balance: 50**\nNobody is below you"
+        );
+        assert!(build_standing_message(None).contains("/bank income"));
+    }
 }

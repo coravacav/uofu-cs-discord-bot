@@ -101,6 +101,7 @@ async fn main() -> Result<()> {
                 add_class_role(),
                 add_dog_role(),
                 admin(),
+                am_i_stefan(),
                 anon_notify(),
                 aur_search(),
                 backup_and_nuke_channel(),
@@ -141,6 +142,7 @@ async fn main() -> Result<()> {
                 yeet(),
                 track_flight(),
                 plane_details(),
+                xkcd(),
             ],
             event_handler: |framework, event| {
                 Box::pin(event_handler(
