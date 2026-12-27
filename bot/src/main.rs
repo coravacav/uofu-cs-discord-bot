@@ -140,6 +140,8 @@ async fn main() -> Result<()> {
                 timeout(),
                 yeet_leaderboard(),
                 yeet(),
+                fastest_yeets(),
+                yoink(),
                 track_flight(),
                 plane_details(),
                 xkcd(),
