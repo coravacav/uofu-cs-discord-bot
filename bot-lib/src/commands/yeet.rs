@@ -1,6 +1,5 @@
 use crate::{
     data::{PoiseContext, State},
-    db::Database,
     economy::YeetLeaderboard,
     utils::{ForwardRefToTracing, GetRelativeTimestamp, MentionableExt, TimeoutExt},
 };
@@ -55,12 +54,21 @@ impl YeetContext {
     }
 }
 
-/// A timeout applied by a yeet, the only kind that can be yoinked.
+/// A timeout applied by a yeet. Only those tracked in [`YeetState`] can be yoinked.
 #[derive(Clone)]
 struct YeetTimeout {
     end: jiff::Timestamp,
     /// Tells the yeet announcement to stop promising a return time.
     yoinked: Arc<Notify>,
+}
+
+impl YeetTimeout {
+    fn new(end: jiff::Timestamp) -> Self {
+        Self {
+            end,
+            yoinked: Arc::new(Notify::new()),
+        }
+    }
 }
 
 /// Someone and the server they are timed out in.
@@ -158,16 +166,15 @@ impl YeetState {
             .or_insert((Instant::now(), 0));
     }
 
-    fn record_yeet_timeout(&self, target: YoinkTarget, end: jiff::Timestamp) -> YeetTimeout {
-        let timeout = YeetTimeout {
-            end,
-            yoinked: Arc::new(Notify::new()),
-        };
+    fn track_yeet_timeout(&self, target: YoinkTarget, timeout: YeetTimeout) {
         let now = jiff::Timestamp::now();
         let mut timeouts = self.yeet_timeouts.lock();
         timeouts.retain(|_, timeout| timeout.end > now);
-        timeouts.insert(target, timeout.clone());
-        timeout
+        timeouts.insert(target, timeout);
+    }
+
+    fn forget_yeet_timeout(&self, target: YoinkTarget) {
+        self.yeet_timeouts.lock().remove(&target);
     }
 
     fn active_yeet_timeout(&self, target: YoinkTarget) -> Option<YeetTimeout> {
@@ -704,10 +711,6 @@ async fn finish_yeet(
         });
     }
 
-    save_to_yeet_leaderboard(&data.db, &targets)
-        .await
-        .trace_err_ok();
-
     for target in targets {
         let shooters = shooters.clone();
 
@@ -716,14 +719,11 @@ async fn finish_yeet(
             let data = Arc::clone(data);
             let yeet_context = yeet_context.clone();
             async move {
-                match guild_id
-                    .timeout(&ctx, &target, Duration::from_secs(YEET_DURATION_SECONDS))
-                    .await
-                {
-                    Ok((_, timeout_end)) => {
-                        let timeout = data
-                            .yeet
-                            .record_yeet_timeout((guild_id, target), timeout_end);
+                match apply_yeet(&ctx, &data.yeet, (guild_id, target)).await {
+                    Ok(AppliedYeet::TimedOut(timeout)) => {
+                        YeetLeaderboard::increment(&data.db, target)
+                            .await
+                            .trace_err_ok();
                         YeetLeaderboard::record_time(&data.db, target, duration)
                             .await
                             .trace_err_ok();
@@ -733,7 +733,20 @@ async fn finish_yeet(
                             .trace_err_ok()
                     }
 
-                    _ => fail_to_yeet_after_vote(ctx, &yeet_context, &shooters, &target)
+                    Ok(AppliedYeet::AlreadyLonger) => channel_id
+                        .send_message(
+                            ctx,
+                            CreateMessage::new().content(format!(
+                                "Sorry {}, but {} is already timed out for longer than a yeet.",
+                                shooters.mention_all(),
+                                target.mention()
+                            )),
+                        )
+                        .await
+                        .map(|_| ())
+                        .trace_err_ok(),
+
+                    Err(_) => fail_to_yeet_after_vote(ctx, &yeet_context, &shooters, &target)
                         .await
                         .trace_err_ok(),
                 };
@@ -744,12 +757,69 @@ async fn finish_yeet(
     Ok(())
 }
 
-async fn save_to_yeet_leaderboard(db: &Database, targets: &[UserId]) -> Result<()> {
-    for &target in targets {
-        YeetLeaderboard::increment(db, target).await?;
+enum AppliedYeet {
+    TimedOut(YeetTimeout),
+    /// The member was left alone, since they are already timed out for longer.
+    AlreadyLonger,
+}
+
+/// Times someone out for a yeet, without cutting short a timeout from elsewhere.
+async fn apply_yeet(ctx: &Context, yeet: &YeetState, target: YoinkTarget) -> Result<AppliedYeet> {
+    let (guild_id, user_id) = target;
+    let disabled_until = fetch_disabled_until(ctx, target).await?;
+    let now = jiff::Timestamp::now();
+    let end = now + Duration::from_secs(YEET_DURATION_SECONDS);
+    let tracked_end = yeet.active_yeet_timeout(target).map(|timeout| timeout.end);
+
+    let plan = plan_yeet(disabled_until, tracked_end, end, now);
+    if plan == YeetPlan::LeaveAlone {
+        return Ok(AppliedYeet::AlreadyLonger);
     }
 
-    Ok(())
+    guild_id.timeout_until(ctx, &user_id, end).await?;
+
+    let timeout = YeetTimeout::new(end);
+    if plan == YeetPlan::Yeet {
+        yeet.track_yeet_timeout(target, timeout.clone());
+    } else {
+        yeet.forget_yeet_timeout(target);
+    }
+
+    Ok(AppliedYeet::TimedOut(timeout))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum YeetPlan {
+    /// Apply a timeout that can be yoinked.
+    Yeet,
+    /// Lengthen a timeout from elsewhere, which can't be yoinked.
+    Extend,
+    /// Keep a timeout from elsewhere that lasts at least as long as the yeet.
+    LeaveAlone,
+}
+
+/// Decides what a yeet does to a member's current timeout. `tracked_end` is the
+/// end of the last yeet they got, if it isn't over.
+fn plan_yeet(
+    disabled_until: Option<i64>,
+    tracked_end: Option<jiff::Timestamp>,
+    yeet_end: jiff::Timestamp,
+    now: jiff::Timestamp,
+) -> YeetPlan {
+    let Some(until) = disabled_until.filter(|until| *until > now.as_second()) else {
+        return YeetPlan::Yeet;
+    };
+
+    let is_from_yeet = tracked_end
+        .is_some_and(|end| timeout_status(disabled_until, end, now) == TimeoutStatus::Yeeted);
+
+    if is_from_yeet {
+        YeetPlan::Yeet
+    } else if until < yeet_end.as_second() {
+        YeetPlan::Extend
+    } else {
+        YeetPlan::LeaveAlone
+    }
 }
 
 /// Formats how long a yeet took in seconds, like `5.007`.
@@ -862,18 +932,29 @@ fn timeout_status(
     }
 }
 
-async fn fetch_timeout_status(
+/// Fetches when a member's timeout ends, in Unix seconds.
+///
+/// Skips the cache, which may not have caught up with a mod's timeout.
+async fn fetch_disabled_until(
     ctx: &Context,
     (guild_id, user_id): YoinkTarget,
-    timeout: &YeetTimeout,
-) -> Result<TimeoutStatus> {
-    // Skips the cache, which may not have caught up with a mod's timeout.
+) -> Result<Option<i64>> {
     let member = ctx.http.get_member(guild_id, user_id).await?;
 
+    Ok(member
+        .communication_disabled_until
+        .map(|until| until.unix_timestamp()))
+}
+
+async fn fetch_timeout_status(
+    ctx: &Context,
+    target: YoinkTarget,
+    timeout: &YeetTimeout,
+) -> Result<TimeoutStatus> {
+    let disabled_until = fetch_disabled_until(ctx, target).await?;
+
     Ok(timeout_status(
-        member
-            .communication_disabled_until
-            .map(|until| until.unix_timestamp()),
+        disabled_until,
         timeout.end,
         jiff::Timestamp::now(),
     ))
@@ -1103,6 +1184,32 @@ mod tests {
     }
 
     #[test]
+    fn yeets_only_replace_their_own_or_shorter_timeouts() {
+        let at = |second| jiff::Timestamp::from_second(second).unwrap();
+        let (now, yeet_end) = (at(1_000), at(1_300));
+        let plan = |until, tracked: Option<i64>| plan_yeet(until, tracked.map(at), yeet_end, now);
+
+        // Not timed out, or no longer.
+        assert_eq!(plan(None, None), YeetPlan::Yeet);
+        assert_eq!(plan(Some(1_000), None), YeetPlan::Yeet);
+        assert_eq!(plan(None, Some(1_200)), YeetPlan::Yeet);
+
+        // Still serving a yeet.
+        assert_eq!(plan(Some(1_200), Some(1_200)), YeetPlan::Yeet);
+        assert_eq!(plan(Some(1_201), Some(1_200)), YeetPlan::Yeet);
+
+        // Timed out by something else.
+        assert_eq!(plan(Some(1_200), None), YeetPlan::Extend);
+        assert_eq!(plan(Some(1_299), None), YeetPlan::Extend);
+        assert_eq!(plan(Some(1_300), None), YeetPlan::LeaveAlone);
+        assert_eq!(plan(Some(90_000), None), YeetPlan::LeaveAlone);
+
+        // Timed out by something else on top of a yeet.
+        assert_eq!(plan(Some(1_250), Some(1_200)), YeetPlan::Extend);
+        assert_eq!(plan(Some(90_000), Some(1_200)), YeetPlan::LeaveAlone);
+    }
+
+    #[test]
     fn yeet_timeouts_are_tracked_per_server_until_they_end() {
         let yeet = YeetState::default();
         let target = (GuildId::new(1), VICTIM);
@@ -1110,16 +1217,19 @@ mod tests {
 
         assert!(yeet.active_yeet_timeout(target).is_none());
 
-        yeet.record_yeet_timeout(target, now - Duration::from_secs(1));
+        yeet.track_yeet_timeout(target, YeetTimeout::new(now - Duration::from_secs(1)));
         assert!(yeet.active_yeet_timeout(target).is_none());
 
         let end = now + Duration::from_secs(YEET_DURATION_SECONDS);
-        yeet.record_yeet_timeout(target, end);
+        yeet.track_yeet_timeout(target, YeetTimeout::new(end));
         assert_eq!(yeet.active_yeet_timeout(target).unwrap().end, end);
         assert!(
             yeet.active_yeet_timeout((GuildId::new(2), VICTIM))
                 .is_none()
         );
+
+        yeet.forget_yeet_timeout(target);
+        assert!(yeet.active_yeet_timeout(target).is_none());
     }
 
     #[test]
