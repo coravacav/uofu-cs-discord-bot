@@ -9,7 +9,10 @@ use std::{
 
 /// Schema migrations, applied in order; `PRAGMA user_version` records how many
 /// have run. Never edit a migration that has been deployed, append a new one.
-const MIGRATIONS: &[&str] = &[include_str!("../migrations/0001_initial.sql")];
+const MIGRATIONS: &[&str] = &[
+    include_str!("../migrations/0001_initial.sql"),
+    include_str!("../migrations/0002_yeet_time.sql"),
+];
 
 const DEFAULT_DB_PATH: &str = "db/kingfisher.sqlite";
 
@@ -122,7 +125,28 @@ fn migrate(conn: &mut Connection) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::Database;
+    use super::{Database, MIGRATIONS, migrate};
+    use rusqlite::Connection;
+
+    #[test]
+    fn migrating_an_initial_database_keeps_yeet_scores_and_adds_yeet_times() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(MIGRATIONS[0]).unwrap();
+        conn.pragma_update(None, "user_version", 1).unwrap();
+        conn.execute("INSERT INTO yeet_score (user_id, count) VALUES (1, 7)", [])
+            .unwrap();
+
+        migrate(&mut conn).unwrap();
+
+        let (count, times): (u64, u64) = conn
+            .query_row(
+                "SELECT count, (SELECT COUNT(*) FROM yeet_time) FROM yeet_score WHERE user_id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((count, times), (7, 0));
+    }
 
     #[test]
     fn file_backed_database_enables_wal_and_foreign_keys() {

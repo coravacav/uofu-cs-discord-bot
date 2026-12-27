@@ -1,3 +1,7 @@
+//! Loading and validating `config.toml`.
+//!
+//! The file is reloaded while the bot runs, so anything here can change between two events.
+
 use crate::lang::ruleset_combinator::RulesetCombinator;
 use crate::starboard::Starboard;
 use color_eyre::eyre::{Result, WrapErr};
@@ -406,5 +410,7 @@ content = "crab"
         assert!(!config.responses.is_empty());
         assert!(!config.starboards.is_empty());
         assert!(!config.ids.protected_class_categories.is_empty());
+        // Discord's embed description limit, which `/help` has to fit in.
+        assert!(config.help_text.unwrap().chars().count() <= 4096);
     }
 }

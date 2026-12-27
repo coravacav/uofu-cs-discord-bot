@@ -1,3 +1,5 @@
+//! The small rule language behind the `ruleset` of an automated response in `config.toml`.
+
 mod case;
 mod rule;
 pub mod ruleset;

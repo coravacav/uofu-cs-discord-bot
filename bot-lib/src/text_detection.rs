@@ -1,3 +1,5 @@
+//! Automated replies to messages that match a configured response.
+
 use crate::{config::ResponseKind, data::State, utils::ForwardRefToTracing};
 use color_eyre::eyre::{Result, bail};
 use parking_lot::Mutex;

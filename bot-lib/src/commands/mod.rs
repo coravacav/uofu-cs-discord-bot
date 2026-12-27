@@ -1,4 +1,9 @@
+//! Every slash and prefix command, one module per feature.
+//!
+//! New commands also have to be added to the command list in `bot/src/main.rs`.
+
 mod admin;
+mod am_i_stefan;
 mod anon_notify;
 mod aur_search;
 mod bank;
@@ -20,9 +25,11 @@ mod set_bot_role;
 mod set_dog_role;
 mod timeout;
 mod track_flight;
+mod xkcd;
 mod yeet;
 
 pub use admin::*;
+pub use am_i_stefan::*;
 pub use anon_notify::*;
 pub use aur_search::*;
 pub use bank::*;
@@ -44,6 +51,7 @@ pub use set_bot_role::*;
 pub use set_dog_role::*;
 pub use timeout::*;
 pub use track_flight::*;
+pub use xkcd::*;
 pub use yeet::*;
 
 use crate::{data::PoiseContext, utils::TimeoutExt};
@@ -58,6 +66,10 @@ pub async fn get_member(ctx: PoiseContext<'_>) -> Result<Member> {
     Ok(guild.member(ctx, author.id).await?)
 }
 
+/// Command check that only lets the configured owner through.
+///
+/// This has side effects: anyone else is timed out for 5 minutes, announced in the channel and
+/// sent a reply, so callers must not reply again after `Ok(false)`.
 pub async fn is_stefan(ctx: PoiseContext<'_>) -> Result<bool> {
     let author = ctx.author();
     let channel_id = ctx.channel_id();

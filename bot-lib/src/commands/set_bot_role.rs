@@ -1,6 +1,7 @@
 use crate::data::PoiseContext;
 use color_eyre::eyre::{OptionExt, Result, WrapErr};
 
+/// Let KingFisher automatically reply to your messages
 #[poise::command(slash_command, rename = "reactme", ephemeral = true, guild_only)]
 pub async fn add_bot_role(ctx: PoiseContext<'_>) -> Result<()> {
     let author = ctx.author();
@@ -20,6 +21,7 @@ pub async fn add_bot_role(ctx: PoiseContext<'_>) -> Result<()> {
     Ok(())
 }
 
+/// Stop KingFisher from automatically replying to your messages
 #[poise::command(slash_command, rename = "ignoreme", ephemeral = true, guild_only)]
 pub async fn remove_bot_role(ctx: PoiseContext<'_>) -> Result<()> {
     let author = ctx.author();

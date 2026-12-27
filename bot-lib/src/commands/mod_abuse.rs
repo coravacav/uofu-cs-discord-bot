@@ -8,6 +8,7 @@ use poise::serenity_prelude::{EditMessage, Mentionable, User};
 use rand::prelude::*;
 use std::{sync::Arc, time::Duration};
 
+/// Time a user out for a while, with some flair (moderator only)
 #[poise::command(slash_command, required_permissions = "MODERATE_MEMBERS", guild_only)]
 pub async fn mod_abuse(
     ctx: PoiseContext<'_>,
