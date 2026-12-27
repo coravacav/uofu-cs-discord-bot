@@ -3,7 +3,7 @@
 use crate::db::Database;
 use color_eyre::eyre::Result;
 use jiff::Timestamp;
-use poise::serenity_prelude::{GuildId, GuildMemberUpdateEvent, UserId};
+use poise::serenity_prelude::{self as serenity, GuildId, GuildMemberUpdateEvent, Member, UserId};
 use rusqlite::{OptionalExtension, params};
 
 /// What a member update means for the member's timeout state.
@@ -31,8 +31,31 @@ fn classify_timeout(previous: Option<i64>, reported: Option<i64>, now: i64) -> T
     }
 }
 
+/// Whether a member update left the timeout as it was. `old` is the previous end
+/// of the timeout, or `None` if the member's previous state is unknown.
+fn is_timeout_unchanged(
+    old: Option<Option<serenity::Timestamp>>,
+    new: Option<serenity::Timestamp>,
+) -> bool {
+    old == Some(new)
+}
+
 /// Records the timeout state carried by a member update event.
-pub async fn track_member_timeout(db: &Database, event: &GuildMemberUpdateEvent) -> Result<()> {
+///
+/// Event handlers run concurrently, so an unrelated update that still carries a
+/// timeout could be recorded after the removal of that timeout and count it again.
+/// `old_member` comes from the cache in gateway order, before handlers are spawned,
+/// so it reliably tells which updates to skip.
+pub async fn track_member_timeout(
+    db: &Database,
+    old_member: Option<&Member>,
+    event: &GuildMemberUpdateEvent,
+) -> Result<()> {
+    let old = old_member.map(|member| member.communication_disabled_until);
+    if is_timeout_unchanged(old, event.communication_disabled_until) {
+        return Ok(());
+    }
+
     let until = event
         .communication_disabled_until
         .map(|until| until.unix_timestamp() * 1000 + i64::from(until.millisecond()));
@@ -130,9 +153,9 @@ impl TimeoutLeaderboard {
 
 #[cfg(test)]
 mod tests {
-    use super::{TimeoutChange, TimeoutLeaderboard, classify_timeout};
+    use super::{TimeoutChange, TimeoutLeaderboard, classify_timeout, is_timeout_unchanged};
     use crate::db::Database;
-    use poise::serenity_prelude::{GuildId, UserId};
+    use poise::serenity_prelude::{GuildId, Timestamp, UserId};
 
     const GUILD: GuildId = GuildId::new(1);
     const USER: UserId = UserId::new(2);
@@ -179,6 +202,23 @@ mod tests {
                 expected,
                 "previous {previous:?}, reported {reported:?}, now {now}"
             );
+        }
+    }
+
+    #[test]
+    fn only_updates_with_a_known_unchanged_timeout_are_skipped() {
+        let end = |seconds| Some(Timestamp::from_unix_timestamp(seconds).unwrap());
+
+        for (name, old, new, skipped) in [
+            ("unchanged timeout", Some(end(200)), end(200), true),
+            ("unchanged without timeout", Some(None), None, true),
+            ("started", Some(None), end(200), false),
+            ("extended", Some(end(200)), end(300), false),
+            ("removed", Some(end(200)), None, false),
+            ("no old member, timed out", None, end(200), false),
+            ("no old member, not timed out", None, None, false),
+        ] {
+            assert_eq!(is_timeout_unchanged(old, new), skipped, "{name}");
         }
     }
 

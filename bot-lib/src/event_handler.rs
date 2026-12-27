@@ -108,8 +108,14 @@ pub async fn event_handler(
                 .await
                 .trace_err_ok();
         }
-        serenity::FullEvent::GuildMemberUpdate { event, .. } => {
-            track_member_timeout(&data.db, event).await.trace_err_ok();
+        serenity::FullEvent::GuildMemberUpdate {
+            old_if_available,
+            event,
+            ..
+        } => {
+            track_member_timeout(&data.db, old_if_available.as_ref(), event)
+                .await
+                .trace_err_ok();
         }
         serenity::FullEvent::InteractionCreate { .. } => {}
         serenity::FullEvent::Ratelimit { data } => {
