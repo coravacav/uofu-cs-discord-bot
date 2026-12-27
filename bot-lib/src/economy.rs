@@ -2,6 +2,7 @@ use crate::db::Database;
 use color_eyre::eyre::{OptionExt, Result};
 use poise::serenity_prelude::UserId;
 use rusqlite::{Connection, OptionalExtension, params};
+use std::time::Duration;
 
 #[derive(Clone, Debug)]
 pub struct Change {
@@ -185,6 +186,36 @@ impl YeetLeaderboard {
         })
         .await
     }
+
+    pub async fn record_time(db: &Database, user_id: UserId, time: Duration) -> Result<()> {
+        let user_id = u64::from(user_id);
+        let duration_ms = u64::try_from(time.as_millis())?;
+        db.with(move |conn| {
+            conn.execute(
+                "INSERT INTO yeet_time (user_id, duration_ms) VALUES (?1, ?2)",
+                params![user_id, duration_ms],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Each user's shortest time to be yeeted, fastest first.
+    pub async fn fastest_times(db: &Database, limit: u32) -> Result<Vec<(UserId, Duration)>> {
+        db.with(move |conn| {
+            let times = conn
+                .prepare(
+                    "SELECT user_id, MIN(duration_ms) AS fastest_ms FROM yeet_time \
+                     GROUP BY user_id ORDER BY fastest_ms, MIN(id) LIMIT ?1",
+                )?
+                .query_map([limit], |row| {
+                    Ok((UserId::new(row.get(0)?), Duration::from_millis(row.get(1)?)))
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok(times)
+        })
+        .await
+    }
 }
 
 #[cfg(test)]
@@ -192,6 +223,32 @@ mod tests {
     use super::{Bank, GambleOutcome, YeetLeaderboard};
     use crate::db::Database;
     use poise::serenity_prelude::UserId;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn fastest_times_rank_each_users_best() {
+        let db = Database::open_in_memory().unwrap();
+        assert!(
+            YeetLeaderboard::fastest_times(&db, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        for (user, ms) in [(1, 9_000), (2, 4_007), (1, 3_500), (3, 60_000), (1, 5_000)] {
+            YeetLeaderboard::record_time(&db, UserId::new(user), Duration::from_millis(ms))
+                .await
+                .unwrap();
+        }
+
+        assert_eq!(
+            YeetLeaderboard::fastest_times(&db, 2).await.unwrap(),
+            [
+                (UserId::new(1), Duration::from_millis(3_500)),
+                (UserId::new(2), Duration::from_millis(4_007)),
+            ]
+        );
+    }
 
     #[tokio::test]
     async fn economy_is_persisted_and_ranked() {

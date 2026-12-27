@@ -36,6 +36,8 @@ help_text = """
 - `/reactme`: Allow KingFisher automatic reactions to reply to your messages (including luck). Enables other features as well.
 - `/ignoreme`: Disallow KingFisher automatic reactions to reply to your messages and disables other features.
 - `/yeet <user>`: Yeet a user with the Bot React role for 5 minutes. 6 yays or nays needed, yay for them, nay for you. You have 90 seconds. 
+- `/yoink <user>`: Vote to end a yeet early.
+- `/fastest_yeets`: Quickest yeets.
 - `/timeout <duration>`: Timeout yourself for a parsable duration (e.g. 1d, 1h, 1m). Discord sets a limit at 4 weeks.
 - `/aur <query> <amount>`: Queries the AUR. Can only display the top 20 entries at maximum.
 - `/reroll_reply`: Reroll the last reply kingfisher made to you.
