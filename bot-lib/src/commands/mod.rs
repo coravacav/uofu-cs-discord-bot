@@ -18,6 +18,7 @@ mod sathya;
 mod set_bot_role;
 mod set_dog_role;
 mod timeout;
+mod timeout_leaderboard;
 mod track_flight;
 mod yeet;
 
@@ -41,6 +42,7 @@ pub use sathya::*;
 pub use set_bot_role::*;
 pub use set_dog_role::*;
 pub use timeout::*;
+pub use timeout_leaderboard::*;
 pub use track_flight::*;
 pub use yeet::*;
 

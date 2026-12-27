@@ -137,6 +137,7 @@ async fn main() -> Result<()> {
                 send_feedback(),
                 status(),
                 timeout(),
+                timeout_leaderboard(),
                 yeet_leaderboard(),
                 yeet(),
                 track_flight(),
